@@ -27,6 +27,7 @@ type JsonKeypoints = {
   lhand: number[][][];  // T x 21 x 3
   rhand: number[][][];  // T x 21 x 3
   face: number[][][];   // T x 53 x 3
+  poseWorld: number[][][];
 };
 
 const FACE_IDXS = [
@@ -117,6 +118,7 @@ function createFakeHolisticResult(frameIndex: number, jsonData: JsonKeypoints): 
 
     // Pose: 33 landmarks
     const pose = jsonData.pose[frameIndex].map(createLandmark);
+    const poseWorld = (jsonData.poseWorld !== undefined) ? jsonData.poseWorld[frameIndex].map(createLandmark) : pose;
 
     // Hands: 21 each → world
     const leftHand = jsonData.lhand[frameIndex].map(createLandmark);
@@ -151,7 +153,7 @@ function createFakeHolisticResult(frameIndex: number, jsonData: JsonKeypoints): 
 
     return {
         // World landmarks (what your code uses)
-        poseWorldLandmarks: [convertPoseToWorld(pose)],
+        poseWorldLandmarks: [poseWorld],
         leftHandWorldLandmarks: [[]],
         rightHandWorldLandmarks: [[]],
         faceWorldLandmarks: [[]],

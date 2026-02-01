@@ -16,6 +16,7 @@ interface PoseResult {
     lhand: number[][][];
     rhand: number[][][];
     face: number[][][];
+    poseWorld: number[][][];
   };
 }
 
@@ -44,16 +45,17 @@ export default function Home() {
     }
   };
 
-  const handleTextSubmit = async () => {
+  const handleTextSubmit = async (mode = "model") => {
     if (!inputText) return alert("Enter text!");
+    console.log(mode);
 
     try {
       setLoading(true);
-      const result: PoseResult = await textToSign(inputText);
+      const result: PoseResult = await textToSign(inputText, mode);
       
       // Console log the pose JSON data
-      console.log("=== Pose Data JSON ===");
-      console.log(JSON.stringify(result, null, 2));
+      // console.log("=== Pose Data JSON ===");
+      // console.log(JSON.stringify(result, null, 2));
       console.log("=== Pose Data Object ===");
       console.log(result);
       
@@ -151,13 +153,26 @@ export default function Home() {
                   className="w-full px-4 py-3 bg-BackgroundColor text-ForegroundColor rounded-md border border-ForegroundColor/20 focus:outline-none focus:border-ForegroundColor/50 placeholder:text-ForegroundColor/40 disabled:opacity-50 disabled:cursor-not-allowed"
                 />
 
-                <button
-                  onClick={handleTextSubmit}
-                  disabled={loading}
-                  className="w-full bg-MenuItemBg text-white font-bold py-3 px-6 rounded-md hover:bg-BackgroundHoverButton transition-colors duration-300 disabled:opacity-50 disabled:cursor-not-allowed"
-                >
-                  {loading ? "Generating..." : "Generate Sign Animation"}
-                </button>
+                {/* Buttons */}
+                <div className="flex flex-col sm:flex-row gap-3">
+                  {/* Primary */}
+                  <button
+                    onClick={() => handleTextSubmit()}
+                    disabled={loading}
+                    className="w-full bg-MenuItemBg text-white font-bold py-3 px-6 rounded-md hover:bg-BackgroundHoverButton transition-colors duration-300 disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    {loading ? "Generating..." : "Generate Model"}
+                  </button>
+
+                  {/* Secondary */}
+                  <button
+                    onClick={() => handleTextSubmit("lookup")}
+                    disabled={loading}
+                    className="w-full bg-MenuItemBg text-white font-bold py-3 px-6 rounded-md hover:bg-BackgroundHoverButton transition-colors duration-300 disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    {loading ? "Generating..." : "Generate Look-Up"}
+                  </button>
+                </div>
               </div>
             </div>
 

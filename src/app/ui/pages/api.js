@@ -25,11 +25,11 @@ export async function uploadVideo(file) {
   }
 }
 
-export async function textToSign(text) {
+export async function textToSign(text, mode) {
   console.log("Sending text to backend:", text);
   
   try {
-    const res = await fetch(`${API_BASE}/text-to-pose`, {
+    const res = await fetch(`${API_BASE}/text-to-pose?mode=${mode}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ text }),

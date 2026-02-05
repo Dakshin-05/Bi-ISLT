@@ -1,6 +1,6 @@
 "use client"
 
-import Home from "./Home"
+import LandingPage from "./LandingPage"
 
 const BISLTitle = ({children}:{children: React.ReactNode}) => {
     return (<p className="text-2xl font-bold">{children}</p>)
@@ -8,6 +8,6 @@ const BISLTitle = ({children}:{children: React.ReactNode}) => {
 export default function MainPage() {
 
     return (<div className="min-h-dvh text-center">
-        <Home />
+        <LandingPage />
     </div>)
 }

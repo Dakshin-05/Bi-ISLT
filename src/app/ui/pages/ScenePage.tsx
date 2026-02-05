@@ -45,11 +45,6 @@ const FACE_IDXS = [
     152,148,176,149,150,136
 ]
 
-const LEFT_HIP = 23;
-const RIGHT_HIP = 24;
-const LEFT_SHOULDER = 11;
-const RIGHT_SHOULDER = 12;
-
 function convertPoseToWorld(
   poseLandmarks: NormalizedLandmark[],
   targetShoulderWidthMeters = 0.4
@@ -118,7 +113,7 @@ function createFakeHolisticResult(frameIndex: number, jsonData: JsonKeypoints): 
 
     // Pose: 33 landmarks
     const pose = jsonData.pose[frameIndex].map(createLandmark);
-    const poseWorld = (jsonData.poseWorld !== undefined) ? jsonData.poseWorld[frameIndex].map(createLandmark) : pose;
+    const poseWorld = (jsonData.poseWorld === undefined || jsonData.poseWorld.length === 0) ? convertPoseToWorld(pose) : jsonData.poseWorld[frameIndex].map(createLandmark);
 
     // Hands: 21 each → world
     const leftHand = jsonData.lhand[frameIndex].map(createLandmark);
@@ -452,11 +447,9 @@ export default function ScenePage() {
         try {
             const savedData = localStorage.getItem('islKeypointsData');
             if (savedData) {
-                const parsedData = JSON.parse(savedData) as Record<string, JsonKeypoints>;
+                const parsedData = JSON.parse(savedData) as JsonKeypoints;
                 console.log('✅ Auto-loaded keypoints from localStorage:', parsedData);
-                const parsedGlossData = Object.values(parsedData)[0];
-                console.log('✅ Single Gloss keypoints:', parsedGlossData);
-                setKeypointsJson(parsedGlossData);
+                setKeypointsJson(parsedData);
                 setCurrentFrameIndex(0);
                 
                 // Optional: Clear the localStorage after loading to prevent reuse
@@ -479,6 +472,9 @@ export default function ScenePage() {
             </BISLButton>
             <BISLButton className="size-[45px]" onClick={() => OpenDrawer("SettingsDrawerOpened", true)}>
                 <SettingFilled />
+            </BISLButton>
+            <BISLButton className="size-[45px]" onClick={onPlayPause} >
+                {playbackState.isPlaying ? <PauseOutlined /> : <PlayCircleOutlined />}
             </BISLButton>
         </div>
 
@@ -538,19 +534,8 @@ export default function ScenePage() {
             onClose={() => OpenDrawer("VideoDrawerOpened", false)} 
             loading={false}
             >
-            <div className="flex justify-around text-[20px] mt-4">
-                <button 
-                className="p-2 size-[40px] font-bold cursor-pointer hover:bg-BackgroundHoverButton flex duration-700 justify-center items-center aspect-square rounded bg-BackgroundButton text-white" 
-                onClick={onPlayPause}
-                >
-                {playbackState.isPlaying ? <PauseOutlined /> : <PlayCircleOutlined />}
-                </button>
-            </div>
 
             <div className='mt-2 flex flex-col gap-y-2'>
-                <label className='cursor-pointer text-white flex justify-center items-center h-[25px] w-full'>
-                    Frames Per Second:
-                </label>
                 <InputNumber 
                 type="number" 
                 controls 
@@ -565,6 +550,6 @@ export default function ScenePage() {
                 )}
             </div>
         </BISLDrawer>
-        <AnimationControlUI KeyFrames={KeyFrames} MotionModelInstance={MotionCap}/>
+        {/* <AnimationControlUI KeyFrames={KeyFrames} MotionModelInstance={MotionCap}/> */}
     </div>)
 }

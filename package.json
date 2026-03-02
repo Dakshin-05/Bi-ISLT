@@ -19,6 +19,7 @@
     "@mediapipe/holistic": "^0.5.1675471629",
     "@mediapipe/pose": "^0.5.1675469404",
     "@mediapipe/tasks-vision": "^0.10.18",
+    "@types/three": "^0.182.0",
     "antd": "^5.22.6",
     "antd-style": "^3.7.1",
     "babylon-mmd": "^0.59.1",
@@ -32,6 +33,7 @@
     "next-themes": "^0.4.4",
     "react": "^18",
     "react-dom": "^18",
+    "three": "^0.182.0",
     "zustand": "^5.0.2"
   },
   "devDependencies": {

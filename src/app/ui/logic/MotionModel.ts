@@ -1,60 +1,57 @@
-import { Engine, Matrix, Quaternion, Space, Vector3, VideoRecorder } from "@babylonjs/core";
-import { HolisticLandmarkerResult, NormalizedLandmark } from "@mediapipe/tasks-vision";
-import { MmdWasmModel, MmdWasmMorphController, ReadonlyRuntimeMorph } from "babylon-mmd";
-import { IMmdRuntimeLinkedBone } from "babylon-mmd/esm/Runtime/IMmdRuntimeLinkedBone";
-import { faceKeypoints, handKeypoints, poseKeypoints } from "./MotionTypes";
-import { KalmanVectorFilter, OneEuroVectorFilter } from "./Filters";
-import * as Kalidokit from 'kalidokit'
-import Encoding from "encoding-japanese"
-import { clamp } from "kalidokit/dist/utils/helpers";
+import * as THREE from 'three'
+import { HolisticLandmarkerResult, NormalizedLandmark } from "@mediapipe/tasks-vision"
+import { faceKeypoints, handKeypoints, poseKeypoints } from "./MotionTypes"
+import { KalmanVectorFilter, OneEuroVectorFilter } from "./Filters_ThreeJS"
+import { clamp } from "kalidokit/dist/utils/helpers"
 
 export type BoneType = "hand" | "pose" | "face"
 
-// Constants for bone names
-export enum MMDModelBones {
-    UpperBody = "上半身",
-    LowerBody = "下半身",
-    LeftArm = "左腕",
-    RightArm = "右腕",
-    LeftElbow = "左ひじ",
-    RightElbow = "右ひじ",
-    LeftWrist = "左手首",
-    RightWrist = "右手首",
-    LeftHip = "左足",
-    RightHip = "右足",
-    LeftAnkle = "左足首",
-    RightAnkle = "右足首",
-    RightKnee = "右ひざ",
-    LeftKnee = "左ひざ",
-    LeftFootIK = "左足ＩＫ",
-    RightFootIK = "右足ＩＫ",
-    Neck = "首",
-    Head = "頭",
-    RootBone = "全ての親",
-    LeftEye = "左目",
-    RightEye = "右目",
-    Eyebrows = "眉",
-    Mouth = "口"
+// ─── Mixamo bone name constants ───────────────────────────────────────────────
+export enum MixamoBones {
+    Hips          = "mixamorigHips",
+    Spine         = "mixamorigSpine",
+    Spine1        = "mixamorigSpine1",
+    Spine2        = "mixamorigSpine2",
+    Neck          = "mixamorigNeck",
+    Head          = "mixamorigHead",
+
+    LeftShoulder  = "mixamorigLeftShoulder",
+    LeftArm       = "mixamorigLeftArm",
+    LeftForeArm   = "mixamorigLeftForeArm",
+    LeftHand      = "mixamorigLeftHand",
+
+    RightShoulder = "mixamorigRightShoulder",
+    RightArm      = "mixamorigRightArm",
+    RightForeArm  = "mixamorigRightForeArm",
+    RightHand     = "mixamorigRightHand",
+
+    LeftUpLeg     = "mixamorigLeftUpLeg",
+    LeftLeg       = "mixamorigLeftLeg",
+    LeftFoot      = "mixamorigLeftFoot",
+
+    RightUpLeg    = "mixamorigRightUpLeg",
+    RightLeg      = "mixamorigRightLeg",
+    RightFoot     = "mixamorigRightFoot",
 }
 
 export type KeyFrameType = {
-    keyNum: number;
+    keyNum: number
     keyData: {
-        boneName: string;
-        position: Float32Array;
-        quanternion: Float32Array;
-    }[];
+        boneName: string
+        position: number[]
+        quaternion: number[]
+    }[]
     morphData: {
-      name: string,
-      weight: number  
+        name: string
+        weight: number
     }[]
 }
 
 export type MotionSettingsType = {
-    BodyCalculate: boolean,
-    LegsCalculate: boolean,
-    ArmsCalculate: boolean,
-    HeadCalculate: boolean,
+    BodyCalculate: boolean
+    LegsCalculate: boolean
+    ArmsCalculate: boolean
+    HeadCalculate: boolean
     FacialAndEyesCalculate: boolean
 }
 
@@ -63,1838 +60,532 @@ export type SETTINGS_CONFIGType = {
 }
 
 const HUMAN_LIMITS = {
-    HIP_X: [-0.5, 0.5],       // Hip rotation forward/backward
-    HIP_Y: [-0.3, 0.3],       // Abduction of the hip to the side
-    HIP_Z: [-0.4, 0.4],       // Hip rotation inward/outward
-    KNEE_Y: [0, 2.0]          // Knee flexion
-};
+    HIP_X:  [-0.5,  0.5] as [number, number],
+    HIP_Y:  [-0.3,  0.3] as [number, number],
+    HIP_Z:  [-0.4,  0.4] as [number, number],
+    KNEE_Y: [ 0,    2.0] as [number, number],
+}
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+
+/**
+ * Convert a NormalizedLandmark to THREE.Vector3.
+ * MediaPipe Y points DOWN in image space; we flip it here so every
+ * direction vector lives in a right-handed Y-up world — matching exactly
+ * what the original code did with `dir.y *= -1` before each calculation.
+ */
+function lmToVec3(lm: NormalizedLandmark, flipY = true): THREE.Vector3 {
+    return new THREE.Vector3(lm.x, flipY ? -lm.y : lm.y, lm.z)
+}
+
+/**
+ * THREE equivalent of Babylon's Quaternion.FromUnitVectorsToRef –
+ * returns the shortest-arc rotation from `from` to `to`.
+ */
+function quatFromUnitVectors(from: THREE.Vector3, to: THREE.Vector3): THREE.Quaternion {
+    return new THREE.Quaternion().setFromUnitVectors(from, to)
+}
+
+/**
+ * Transform a direction vector into the local space of a given quaternion
+ * (equivalent to Vector3.TransformNormal(dir, rotationMatrix.invert())).
+ */
+function toLocalSpace(dir: THREE.Vector3, rotation: THREE.Quaternion): THREE.Vector3 {
+    return dir.clone().applyQuaternion(rotation.clone().invert())
+}
+
+// ─── Main class ───────────────────────────────────────────────────────────────
 
 export class MotionModel {
-    public _Recorder?: VideoRecorder
-    public _Model?: MmdWasmModel
-    public boneMap: Map<string, IMmdRuntimeLinkedBone> = new Map();
+    public _Model?:  THREE.Group
+    public boneMap:  Map<string, THREE.Bone> = new Map()
     public keyframes: KeyFrameType[] = []
-    public CONFIG = {
-        POSE_SCALE: 15,
-        LERP_FACTOR: 0.3,
-        EYE_MOVEMENT_SCALE: 0.05,
-        POSE_SETTINGS_SCALE: 1.5
-    };
-    public SETTINGS_CONFIG = {
-        POSE_Y_SCALE: 0
-    }
-    public MotionSettings: MotionSettingsType = {
-        BodyCalculate: true,
-        LegsCalculate: true,
-        ArmsCalculate: true,
-        HeadCalculate: true,
-        FacialAndEyesCalculate: true
-    }
-    public setSettings(setting: MotionSettingsType) {
-        this.MotionSettings = setting;
-    }
-    constructor(private lerpFactor: number = 0.3) { }
 
-    searchBone(name: string | MMDModelBones) {
-        return this.boneMap.get(name);
+    public CONFIG = {
+        POSE_SCALE:         15,
+        LERP_FACTOR:        0.3,
+        EYE_MOVEMENT_SCALE: 0.05,
+        POSE_SETTINGS_SCALE: 1.5,
     }
-    init(Model: MmdWasmModel, Engine: Engine) {
-        this._Model = Model;
-        this._Recorder = new VideoRecorder(Engine)
-        this._Model.skeleton.bones.forEach((el) => {
-            this.boneMap.set(el.name, el);
+
+    public SETTINGS_CONFIG: SETTINGS_CONFIGType = {
+        POSE_Y_SCALE: 0,
+    }
+
+    public MotionSettings: MotionSettingsType = {
+        BodyCalculate:          true,
+        LegsCalculate:          true,
+        ArmsCalculate:          true,
+        HeadCalculate:          true,
+        FacialAndEyesCalculate: true,
+    }
+
+    private skeleton?: THREE.Skeleton
+
+    public setSettings(setting: MotionSettingsType) {
+        this.MotionSettings = setting
+    }
+
+    constructor(private lerpFactor: number = 0.3) {}
+
+    searchBone(name: string | MixamoBones): THREE.Bone | undefined {
+        return this.boneMap.get(name)
+    }
+
+    init(model: THREE.Group) {
+        this._Model = model
+
+        model.traverse((child) => {
+            if (child instanceof THREE.SkinnedMesh) {
+                this.skeleton = child.skeleton
+                this.skeleton.bones.forEach((bone) => {
+                    this.boneMap.set(bone.name, bone)
+                })
+                console.log('Found skeleton with bones:', Array.from(this.boneMap.keys()))
+            }
         })
     }
 
-    // Method for loading and playing a VMD file
-    async loadAndPlayVmdAnimation(vmdBlob: Blob): Promise<boolean> {
-        if (!this._Model) {
-            console.error("The model is not initialized.");
-            return false;
-        }
+    // ── Bone setters ────────────────────────────────────────────────────────
 
-        try {
-            // Create a URL from a Blob
-            const vmdUrl = URL.createObjectURL(vmdBlob);
-
-            // Load the animation via the babylon-mmd API
-            // Use type casting to access properties that may be missing in the type.
-            const mmdModel = this._Model as any;
-            if (mmdModel.runtime && mmdModel.runtime.vmdLoader) {
-                // Reset the previous animation
-                if (mmdModel.animation) {
-                    mmdModel.animation.stop();
-                }
-
-                // Load a new animation from VMD
-                const motion = await mmdModel.runtime.vmdLoader.loadAsync("motion", vmdUrl);
-                // Add and start the animation
-                mmdModel.addAnimation(motion);
-                mmdModel.setAnimation("motion");
-                mmdModel.play();
-
-                // Releasable URL
-                URL.revokeObjectURL(vmdUrl);
-
-                return true;
-            }
-
-            // Release the URL in case of an error
-            URL.revokeObjectURL(vmdUrl);
-            return false;
-        } catch (error) {
-            console.error("Error loading VMD animation:", error);
-            return false;
+    setRotation(boneName: MixamoBones, rotation: THREE.Quaternion, lerp = true): void {
+        const bone = this.boneMap.get(boneName)
+        if (!bone) return
+        if (lerp) {
+            bone.quaternion.slerp(rotation, this.lerpFactor)
+        } else {
+            bone.quaternion.copy(rotation)
         }
     }
 
-    setRotation(boneName: MMDModelBones, rotation: Quaternion, Space: Space = 0): void {
-        if (this.boneMap.size > 0) {
-            const bone = this.boneMap.get(boneName);
-            if (bone) {
-                bone.setRotationQuaternion(Quaternion.Slerp(bone.rotationQuaternion, rotation, this.lerpFactor),
-                    Space
-                )
-            }
+    setPosition(boneName: MixamoBones, position: THREE.Vector3, lerp = true): void {
+        const bone = this.boneMap.get(boneName)
+        if (!bone) return
+        if (lerp) {
+            bone.position.lerp(position, this.lerpFactor)
+        } else {
+            bone.position.copy(position)
         }
     }
+
+    // ── Main entry point ────────────────────────────────────────────────────
 
     motionCalculate(holisticResult: HolisticLandmarkerResult) {
-        if (!this._Model) return;
-        var { mainBody, poseLandmarks, leftWorldFingers, rightWorldFingers, faceLandmarks } = new HolisticParser(holisticResult);
-        var UpperBodyRotation = this.calculateUpperBodyRotation(mainBody);
-        var LowerBodyRotation = this.calculateLowerBodyRotation(mainBody);
-        const HeadRotation = this.calculateHeadRotation(mainBody, UpperBodyRotation);
-        const [leftShoulderRot, leftElbowRot, leftWristRot] = this.calculateArmRotation(
+        if (!this._Model) return
+
+        const {
             mainBody,
+            poseLandmarks,
             leftWorldFingers,
-            {
-                upperBodyRot: UpperBodyRotation,
-                lowerBodyRot: LowerBodyRotation
-            },
-            "left_shoulder",
-            "left_elbow",
-            "left_wrist",
-            false
-        );
-        const [rightShoulderRot, rightElbowRot, rightWristRot] = this.calculateArmRotation(
-            mainBody,
             rightWorldFingers,
-            {
-                upperBodyRot: UpperBodyRotation,
-                lowerBodyRot: LowerBodyRotation
-            },
-            "right_shoulder",
-            "right_elbow",
-            "right_wrist",
-            true
-        );
-        const [
-            lefthipRotation,
-            leftfootRotation
-        ] = this.calculateLegRotation(
-            mainBody,
-            "left_hip",
-            "left_knee",
-            "left_ankle",
-            LowerBodyRotation);
-        const [
-            righthipRotation,
-            rightfootRotation
-        ] = this.calculateLegRotation(
-            mainBody,
-            "right_hip",
-            "right_knee",
-            "right_ankle",
-            LowerBodyRotation);
+            faceLandmarks,
+        } = new HolisticParser(holisticResult)
+
+        const upperBodyRot = this.calculateUpperBodyRotation(mainBody)
+        const lowerBodyRot = this.calculateLowerBodyRotation(mainBody)
+        const headRot      = this.calculateHeadRotation(mainBody, upperBodyRot)
+
+        const [leftShoulderRot,  leftElbowRot,  leftWristRot]  = this.calculateArmRotation(
+            mainBody, leftWorldFingers,
+            { upperBodyRot, lowerBodyRot },
+            "left_shoulder", "left_elbow", "left_wrist", false,
+        )
+        const [rightShoulderRot, rightElbowRot, rightWristRot] = this.calculateArmRotation(
+            mainBody, rightWorldFingers,
+            { upperBodyRot, lowerBodyRot },
+            "right_shoulder", "right_elbow", "right_wrist", true,
+        )
+
+        const [leftHipRot,  leftFootRot]  = this.calculateLegRotation(
+            mainBody, "left_hip",  "left_knee",  "left_ankle",  lowerBodyRot,
+        )
+        const [rightHipRot, rightFootRot] = this.calculateLegRotation(
+            mainBody, "right_hip", "right_knee", "right_ankle", lowerBodyRot,
+        )
+
         if (this.MotionSettings.BodyCalculate) {
-            this.moveBody(poseLandmarks);
-            this.setRotation(MMDModelBones.LowerBody, LowerBodyRotation);
-            this.setRotation(MMDModelBones.UpperBody, UpperBodyRotation);
+            this.moveBody(poseLandmarks)
+            this.setRotation(MixamoBones.Spine,  lowerBodyRot)
+            this.setRotation(MixamoBones.Spine1, upperBodyRot)
         }
 
         if (this.MotionSettings.ArmsCalculate) {
-            this.setRotation(MMDModelBones.RightArm, rightShoulderRot);
-            this.setRotation(MMDModelBones.LeftArm, leftShoulderRot);
-            this.setRotation(MMDModelBones.RightElbow, rightElbowRot);
-            this.setRotation(MMDModelBones.LeftElbow, leftElbowRot);
-            this.setRotation(MMDModelBones.RightWrist, rightWristRot);
-            this.setRotation(MMDModelBones.LeftWrist, leftWristRot);
+            this.setRotation(MixamoBones.LeftArm,     leftShoulderRot)
+            this.setRotation(MixamoBones.RightArm,    rightShoulderRot)
+            this.setRotation(MixamoBones.LeftForeArm, leftElbowRot)
+            this.setRotation(MixamoBones.RightForeArm,rightElbowRot)
+            this.setRotation(MixamoBones.LeftHand,    leftWristRot)
+            this.setRotation(MixamoBones.RightHand,   rightWristRot)
         }
+
         // if (this.MotionSettings.LegsCalculate) {
-        //     this.setRotation(MMDModelBones.LeftHip, lefthipRotation);
-        //     this.setRotation(MMDModelBones.LeftAnkle, leftfootRotation, Space.WORLD);
-        //     this.setRotation(MMDModelBones.RightHip, righthipRotation);
-        //     this.setRotation(MMDModelBones.RightAnkle, rightfootRotation, Space.WORLD);
-        //     this.moveFoot("left", mainBody);
-        //     this.moveFoot("right", mainBody);
+        //     this.setRotation(MixamoBones.LeftUpLeg,  leftHipRot)
+        //     this.setRotation(MixamoBones.RightUpLeg, rightHipRot)
+        //     this.setRotation(MixamoBones.LeftFoot,   leftFootRot)
+        //     this.setRotation(MixamoBones.RightFoot,  rightFootRot)
         // }
+
         // if (this.MotionSettings.HeadCalculate) {
-        //     this.setRotation(MMDModelBones.Head, HeadRotation);
-        // }
-        // if (this.MotionSettings.FacialAndEyesCalculate) {
-        //     this.updateFacialExpressions(faceLandmarks);
-        //     this.updateEyeMovement(faceLandmarks);
+        //     this.setRotation(MixamoBones.Neck, headRot)
+        //     this.setRotation(MixamoBones.Head, headRot)
         // }
 
-        this.rotateFingers(leftWorldFingers, "left");
-        this.rotateFingers(rightWorldFingers, "right");
-        //set keyframes
-        this.keyframes.push({
-            keyNum: this.keyframes.length + 1,
-            keyData: this.get_keyframe_data(),
-            morphData: this.get_morph_data()
-        })
-
-    }
-    get_keyframe_data() {
-        var res: typeof this.keyframes[0]["keyData"] = []
-        this.boneMap.forEach((el) => {
-            res.push({
-                boneName: el.name,
-                position: new Float32Array([el.position.x, el.position.y, el.position.z]),
-                quanternion: new Float32Array([el.rotationQuaternion.x, el.rotationQuaternion.y, el.rotationQuaternion.z, el.rotationQuaternion.w])
-            })
-        })
-        return res;
-    }
-    get_morph_data() {
-        if (!this._Model) return []
-        return [
-            ...this._Model.morph.morphs.map((el) => {
-                return { name: el.name, weight: this._Model!.morph.getMorphWeight(el.name) }
-            })
-        ]
-    }
-    moveBody(bodyLand: NormalizedLandmark[]): void {
-        const hipLeft3D = this.getKeyPoint(bodyLand, "left_hip", "pose");
-        const hipRight3D = this.getKeyPoint(bodyLand, "right_hip", "pose");
-        const shoulderLeft3D = this.getKeyPoint(bodyLand, "left_shoulder", "pose");
-        const shoulderRight3D = this.getKeyPoint(bodyLand, "right_shoulder", "pose");
-
-        if (!hipLeft3D || !hipRight3D || !shoulderLeft3D || !shoulderRight3D) return;
-
-        // Applying filtering to smooth out movements
-        const hipLeftFiltered = new OneEuroVectorFilter(0, Vector3.Zero(), Vector3.Zero(), 0.5, 0.1).next(Date.now(), hipLeft3D);
-        const hipRightFiltered = new OneEuroVectorFilter(0, Vector3.Zero(), Vector3.Zero(), 0.5, 0.1).next(Date.now(), hipRight3D);
-        const shoulderLeftFiltered = new OneEuroVectorFilter(0, Vector3.Zero(), Vector3.Zero(), 0.5, 0.1).next(Date.now(), shoulderLeft3D);
-        const shoulderRightFiltered = new OneEuroVectorFilter(0, Vector3.Zero(), Vector3.Zero(), 0.5, 0.1).next(Date.now(), shoulderRight3D);
-
-        const hipCenter3D = Vector3.Center(
-            hipLeftFiltered,
-            hipRightFiltered
-        );
-        const shoulderCenter3D = Vector3.Center(
-            shoulderLeftFiltered,
-            shoulderRightFiltered
-        );
-        const spineLength = Vector3.Distance(hipCenter3D, shoulderCenter3D);
-        const spineLengthNormalized = Kalidokit.Utils.clamp(spineLength - 1, -2, 0);
-        const dampingFactor = 0.7; // Damping coefficient for horizontal movements
-        const hipsWorldPosition = {
-            x: Kalidokit.Utils.clamp(hipCenter3D.x - 0.4, -1, 1) * dampingFactor,
-            y: 0,
-            z: spineLengthNormalized * Math.pow(spineLengthNormalized * -2, 2)
-        };
-        hipsWorldPosition.x *= hipsWorldPosition.z;
-        const rootBone = this.searchBone(MMDModelBones.RootBone);
-        if (!rootBone) return;
-        const stableYPosition = (hipCenter3D.y) + this.SETTINGS_CONFIG.POSE_Y_SCALE;
-        const mmdPosition = new Vector3(
-            -hipsWorldPosition.x * 25,
-            stableYPosition,
-            hipsWorldPosition.z * 0.8 // Reduce Z-axis movement
-        );
-        const smoothingFactor = Math.min(this.CONFIG.LERP_FACTOR, 0.2);
-        rootBone.position = Vector3.Lerp(
-            rootBone.position,
-            mmdPosition,
-            smoothingFactor
-        );
+        this.storeKeyframe()
     }
 
-    updateFacialExpressions(faceLandmarks: NormalizedLandmark[]): void {
-        const targetWeights = this.calculateFacialExpressions(faceLandmarks);
+    // ── Body position ────────────────────────────────────────────────────────
 
-        Object.keys(targetWeights).forEach((morphName) => {
-            var _currentMorphWeights = this._Model?.morph.getMorphWeight(morphName)
-            const current = _currentMorphWeights || 0;
-            const target = targetWeights[morphName];
-            const newWeight = current + (target - current) * this.lerpFactor;
-            _currentMorphWeights = Math.min(Math.max(newWeight, 0), 1);
-            this._Model?.morph?.setMorphWeight(morphName, _currentMorphWeights);
-        });
-    }
-    calculateFacialExpressions(faceLandmarks: NormalizedLandmark[]): { [key: string]: number } {
-        const get = (name: string) => this.getKeyPoint(faceLandmarks, name, "face");
-        // Mouth landmarks
-        const upperLipTop = get("upper_lip_top");
-        const lowerLipBottom = get("lower_lip_bottom");
-        const mouthLeft = get("mouth_left");
-        const mouthRight = get("mouth_right");
-        const upperLipCenter = get("upper_lip_center");
-        const lowerLipCenter = get("lower_lip_center");
-        const leftCorner = get("left_corner");
-        const rightCorner = get("right_corner");
-        const leftEyeUpper = get("left_eye_upper");
-        const leftEyeLower = get("left_eye_lower");
-        const rightEyeUpper = get("right_eye_upper");
-        const rightEyeLower = get("right_eye_lower");
+    moveBody(poseLandmarks: NormalizedLandmark[]) {
+        if (poseLandmarks.length === 0) return
 
-        const calculateEyeBlink = (): { leftBlink: number, rightBlink: number } => {
-            if (!leftEyeUpper || !leftEyeLower || !rightEyeUpper || !rightEyeLower) {
-                return { leftBlink: 0, rightBlink: 0 };
-            }
+        const leftHip  = poseLandmarks[poseKeypoints.left_hip]
+        const rightHip = poseLandmarks[poseKeypoints.right_hip]
+        if (!leftHip || !rightHip) return
 
-            const leftEyeDistance = Vector3.Distance(leftEyeUpper, leftEyeLower);
-            const rightEyeDistance = Vector3.Distance(rightEyeUpper, rightEyeLower);
-            const baseThreshold = 0.08;
-            const leftBlink = Math.min(Math.max(1 - (leftEyeDistance - baseThreshold) * 8, 0), 1);
-            const rightBlink = Math.min(Math.max(1 - (rightEyeDistance - baseThreshold) * 8, 0), 1);
+        // Use Y-flipped vectors so "up" is positive in world space
+        const hipLeft3D  = lmToVec3(leftHip)
+        const hipRight3D = lmToVec3(rightHip)
+        const hipCenter  = hipLeft3D.clone().add(hipRight3D).multiplyScalar(0.5)
 
-            return { leftBlink, rightBlink };
-        };
+        const leftShoulder  = poseLandmarks[poseKeypoints.left_shoulder]
+        const rightShoulder = poseLandmarks[poseKeypoints.right_shoulder]
+        if (!leftShoulder || !rightShoulder) return
 
-        const { leftBlink, rightBlink } = calculateEyeBlink();
+        const shoulderLeft3D  = lmToVec3(leftShoulder)
+        const shoulderRight3D = lmToVec3(rightShoulder)
+        const shoulderCenter  = shoulderLeft3D.clone().add(shoulderRight3D).multiplyScalar(0.5)
 
-        const calculateMouthShape = (): {
-            openness: number;
-            width: number;
-            smile: number
-        } => {
-            if (!upperLipTop || !lowerLipBottom || !mouthLeft || !mouthRight ||
-                !upperLipCenter || !lowerLipCenter || !leftCorner || !rightCorner) {
-                return { openness: 0, width: 0, smile: 0 };
-            }
+        const spineLength = hipCenter.distanceTo(shoulderCenter)
+        // Same squash formula as original: clamp to [−2, 0] then drive Z
+        const spineLengthNormalized = clamp(spineLength - 1, -2, 0)
+        const dampingFactor = 0.7
 
-            // Calculation of mouth openness
-            const mouthHeight = Vector3.Distance(upperLipTop, lowerLipBottom);
-            const mouthWidth = Vector3.Distance(mouthLeft, mouthRight);
-            const openness = Math.min(Math.max((mouthHeight / mouthWidth - 0.1) / 0.5, 0), 0.7);
+        const hipsX = clamp(hipCenter.x - 0.4, -1, 1) * dampingFactor
+        const hipsZ = spineLengthNormalized * Math.pow(spineLengthNormalized * -2, 2)
 
-            // Calculating the width of the mouth relative to the face
-            const faceWidth = Vector3.Distance(get("left_ear")!, get("right_ear")!);
-            const relativeWidth = mouthWidth / faceWidth;
-            const width = Math.min(Math.max((relativeWidth - 0.45) / 0.1, -1), 1);
+        const hipsBone = this.searchBone(MixamoBones.Hips)
+        if (!hipsBone) return
 
-            // Calculation of the smile
-            const mouthCenter = Vector3.Center(upperLipCenter, lowerLipCenter);
-            const leftLift = Vector3.Distance(leftCorner, mouthCenter);
-            const rightLift = Vector3.Distance(rightCorner, mouthCenter);
-            const averageLift = (leftLift + rightLift) / 2;
-            const smile = Math.min(Math.max((averageLift - mouthWidth * 0.3) / (mouthWidth * 0.2), -1), 1);
-
-            return { openness, width, smile };
-        };
-
-        const { openness: mouthOpenness, width: mouthWidth, smile: mouthSmile } = calculateMouthShape();
-
-        // Eyebrows and other expressions
-        const leftBrow = get("left_eye_upper");
-        const rightBrow = get("right_eye_upper");
-        const browHeight = leftBrow && rightBrow
-            ? (leftBrow.y + rightBrow.y) / 2
-            : 0.5;
-
-        return {
-            "まばたき": leftBlink,
-            "まばたき右": rightBlink,
-            "あ": Math.pow(mouthOpenness, 1.5),
-            "い": Math.max(0, -mouthWidth) * 0.7,
-            "う": Math.max(0, mouthWidth) * 0.7,
-            "お": Math.max(0, mouthOpenness - 0.3) * 1.5,
-            "わ": Math.max(0, mouthSmile) * (1 - Math.min(mouthOpenness, 1) * 0.7),
-            "にやり": Math.max(0, mouthSmile) * Math.min(mouthOpenness, 1) * 0.8,
-            "∧": Math.max(0, -mouthSmile) * 0.5,
-            "困る": Math.max(0, browHeight - 0.6) * 2.0,
-            "怒り": Math.max(0, 0.5 - browHeight) * 2.0
-        };
+        const stableY = hipCenter.y + this.SETTINGS_CONFIG.POSE_Y_SCALE
+        const target = new THREE.Vector3(
+            -hipsX * hipsZ * 25,
+            stableY,
+            hipsZ * 0.8,
+        )
+        hipsBone.position.lerp(target, Math.min(this.CONFIG.LERP_FACTOR, 0.2))
     }
 
-    endRecordMp4() {
-        if (this._Recorder && this._Recorder.isRecording) this._Recorder.stopRecording();
+    // ── Upper body rotation ──────────────────────────────────────────────────
 
+    calculateUpperBodyRotation(landmarks: NormalizedLandmark[]): THREE.Quaternion {
+        const leftShoulder  = landmarks[poseKeypoints.left_shoulder]
+        const rightShoulder = landmarks[poseKeypoints.right_shoulder]
+        if (!leftShoulder || !rightShoulder) return new THREE.Quaternion()
+
+        // Flip Y so the shoulder line lives in Y-up space
+        const filteredLeft  = lmToVec3(leftShoulder)
+        const filteredRight = lmToVec3(rightShoulder)
+
+        // Spine direction = left - right (same as original: leftVec.subtract(rightVec))
+        const spineDir = filteredLeft.clone().sub(filteredRight).normalize()
+        const defaultDir = new THREE.Vector3(1, 0, 0)
+        const spineRotation = quatFromUnitVectors(defaultDir, spineDir)
+
+        // Bend: shoulder centre relative to world origin
+        const shoulderCenter = filteredLeft.clone().add(filteredRight).multiplyScalar(0.5)
+        const bendDir = shoulderCenter.normalize()
+        const bendAngle = Math.acos(THREE.MathUtils.clamp(bendDir.dot(new THREE.Vector3(0, 1, 0)), -1, 1))
+        const bendAxis  = new THREE.Vector3().crossVectors(new THREE.Vector3(0, 1, 0), bendDir).normalize()
+        const bendRotation = new THREE.Quaternion().setFromAxisAngle(bendAxis, bendAngle)
+
+        return spineRotation.multiply(bendRotation)
     }
-    startRecordMp4(VideoCurrentRef: HTMLVideoElement) {
-        VideoCurrentRef.play()
-        if (this._Recorder) {
-            this._Recorder.startRecording("akira.mp4", 0);
+
+    // ── Lower body rotation ──────────────────────────────────────────────────
+
+    calculateLowerBodyRotation(landmarks: NormalizedLandmark[]): THREE.Quaternion {
+        const leftHip  = landmarks[poseKeypoints.left_hip]
+        const rightHip = landmarks[poseKeypoints.right_hip]
+        if (!leftHip || !rightHip) return new THREE.Quaternion()
+
+        // Flip Y — same as original's `hipDir.y *= -1`
+        const hipLeft  = lmToVec3(leftHip)
+        const hipRight = lmToVec3(rightHip)
+
+        // hipDir = left − right  (matches original: leftHip.subtract(rightHip))
+        const hipDir    = hipLeft.clone().sub(hipRight).normalize()
+        const defaultDir = new THREE.Vector3(1, 0, 0)
+
+        return quatFromUnitVectors(defaultDir, hipDir)
+    }
+
+    // ── Head rotation ────────────────────────────────────────────────────────
+
+    calculateHeadRotation(
+        landmarks: NormalizedLandmark[],
+        upperBodyRot: THREE.Quaternion,
+    ): THREE.Quaternion {
+        const nose       = landmarks[poseKeypoints.nose]
+        const leftShoulder  = landmarks[poseKeypoints.left_shoulder]
+        const rightShoulder = landmarks[poseKeypoints.right_shoulder]
+        if (!nose || !leftShoulder || !rightShoulder) return new THREE.Quaternion()
+
+        // Neck = midpoint of shoulders (same origin as original)
+        const neckPos = lmToVec3(leftShoulder).add(lmToVec3(rightShoulder)).multiplyScalar(0.5)
+        // Head direction in world space (Y already flipped by lmToVec3)
+        const headDir = lmToVec3(nose).sub(neckPos).normalize()
+
+        // Convert to upper-body local space
+        const localHeadDir = toLocalSpace(headDir, upperBodyRot)
+
+        // Horizontal component for yaw
+        const forwardDir = new THREE.Vector3(localHeadDir.x, 0, localHeadDir.z).normalize()
+
+        // Tilt (pitch) — with the same −π/9 offset the original used
+        const tiltAngle = Math.atan2(-localHeadDir.y, forwardDir.length())
+        const tiltOffset = -Math.PI / 9
+        const adjustedTilt = tiltAngle + tiltOffset
+
+        // Build the same two-quaternion combination as the original:
+        // yaw from forwardDir, pitch around Right
+        const yawQuat  = new THREE.Quaternion().setFromUnitVectors(
+            new THREE.Vector3(0, 0, 1),
+            forwardDir.lengthSq() > 0.001 ? forwardDir : new THREE.Vector3(0, 0, 1),
+        )
+        const tiltQuat = new THREE.Quaternion().setFromAxisAngle(
+            new THREE.Vector3(1, 0, 0),
+            adjustedTilt,
+        )
+
+        return yawQuat.multiply(tiltQuat)
+    }
+
+    // ── Arm rotation ─────────────────────────────────────────────────────────
+
+    private calculateArmRotation(
+        landmarks: NormalizedLandmark[],
+        handLandmarks: NormalizedLandmark[],
+        bodyRot: { upperBodyRot: THREE.Quaternion; lowerBodyRot: THREE.Quaternion },
+        shoulderKey: string,
+        elbowKey: string,
+        wristKey: string,
+        isRight: boolean,
+    ): [THREE.Quaternion, THREE.Quaternion, THREE.Quaternion] {
+        const shoulder = landmarks[poseKeypoints[shoulderKey as keyof typeof poseKeypoints]]
+        const elbow    = landmarks[poseKeypoints[elbowKey    as keyof typeof poseKeypoints]]
+        const wrist    = landmarks[poseKeypoints[wristKey    as keyof typeof poseKeypoints]]
+
+        if (!shoulder || !elbow || !wrist) {
+            return [new THREE.Quaternion(), new THREE.Quaternion(), new THREE.Quaternion()]
         }
 
-    }
-    getKeyPoint(landMark: NormalizedLandmark[] | null, name: string, boneType: BoneType): Vector3 | null {
-        if (!landMark || landMark.length == 0) return null;
-        switch (boneType) {
-            case "face":
-                var point = landMark[faceKeypoints[name]]
-                const scaleX = 10;
-                const scaleY = 10;
-                const scaleZ = 5;
-                return point ? new Vector3(point.x * scaleX, point.y * scaleY, point.z * scaleZ) : null
-            case "hand":
-                var point = landMark[handKeypoints[name]]
-                return point ? new Vector3(point.x, point.y, point.z) : null
-            case "pose":
-                var point = landMark[poseKeypoints[name]]
-                return point ? new Vector3(point.x, point.y, point.z) : null
-            default:
-                return null
+        const shoulderVec = lmToVec3(shoulder)
+        const elbowVec    = lmToVec3(elbow)
+        const wristVec    = lmToVec3(wrist)
+
+        const shoulderRot = this.calculateShoulderRotation(shoulderVec, elbowVec, bodyRot.upperBodyRot, isRight)
+        const elbowRot    = this.calculateElbowRotation(bodyRot.upperBodyRot, elbowVec, wristVec, isRight)
+
+        // Wrist rotation — needs a hand landmark (thumb_mcp = index 2 in MediaPipe hand)
+        let wristRot = new THREE.Quaternion()
+        const thumbMcp = handLandmarks?.[handKeypoints.thumb_mcp]
+        if (thumbMcp) {
+            wristRot = this.calculateWristRotation(
+                wristVec,
+                lmToVec3(thumbMcp),
+                bodyRot.lowerBodyRot,
+                isRight,
+            )
         }
+
+        return [shoulderRot, elbowRot, wristRot]
     }
 
+    /**
+     * Direct port of the original calculateShoulderRotation.
+     * armDir = elbow − shoulder, Y flipped, then transformed to upper-body local space,
+     * then rotated from the T-pose default direction to that local direction.
+     */
+    private calculateShoulderRotation(
+        shoulder: THREE.Vector3,
+        elbow: THREE.Vector3,
+        upperBodyRot: THREE.Quaternion,
+        isRight: boolean,
+    ): THREE.Quaternion {
+        // Y already flipped by lmToVec3 — no extra flip needed here
+        const armDir = elbow.clone().sub(shoulder).normalize()
+        const localArmDir = toLocalSpace(armDir, upperBodyRot)
 
+        // T-pose default: arms point outward along ±X, slightly down
+        const defaultDir = new THREE.Vector3(isRight ? -1 : 1, -1, 0).normalize()
 
-    rotateFingers(hand: NormalizedLandmark[] | null, side: "left" | "right"): void {
-        if (!hand || hand.length === 0) return;
-
-        const fingerNames = ["親指", "人指", "中指", "薬指", "小指"];
-        const fingerJoints = ["", "１", "２", "３"];
-        const maxAngle = Math.PI / 2.5; // Maximum bend angle for fingers
-        const maxEndSegmentAngle = (Math.PI * 2) / 3; // Maximum bend angle for the end segment
-        const fingerBaseIndices = [1, 5, 9, 13, 17]; // Base indices for each finger
-
-        fingerNames.forEach((fingerName, fingerIndex) => {
-            fingerJoints.forEach((joint, jointIndex) => {
-                const boneName = `${side === "left" ? "左" : "右"}${fingerName}${joint}`;
-                const bone = this.searchBone(boneName);
-
-                if (bone) {
-                    const baseIndex = fingerBaseIndices[fingerIndex];
-                    const currentIndex = baseIndex + jointIndex;
-                    const nextIndex = baseIndex + jointIndex + 1;
-
-                    let rotationAngle = 0;
-
-                    if (nextIndex < hand.length) {
-                        const currentPoint = new Vector3(hand[currentIndex].x, hand[currentIndex].y, hand[currentIndex].z);
-                        const nextPoint = new Vector3(hand[nextIndex].x, hand[nextIndex].y, hand[nextIndex].z);
-
-                        const segmentVector = nextPoint.subtract(currentPoint);
-
-                        let defaultVector: Vector3;
-                        if (fingerName === "親指") {
-                            defaultVector = new Vector3(side === "left" ? -1 : 1, 1, 0); // Thumb default direction
-                        } else {
-                            defaultVector = new Vector3(side === "left" ? -1 : 1, -1, 0); // Other fingers default direction
-                        }
-
-                        rotationAngle = Vector3.GetAngleBetweenVectors(segmentVector, defaultVector, new Vector3(1, 0, 0));
-
-                        const isEndSegment = jointIndex === 3;
-                        const currentMaxAngle = isEndSegment ? maxEndSegmentAngle : maxAngle;
-
-                        rotationAngle = Math.min(Math.max(rotationAngle, 0), currentMaxAngle);
-
-                        if (isEndSegment && rotationAngle > maxAngle) {
-                            rotationAngle = 0; // Prevent over-bending for the end segment
-                        }
-                    }
-
-                    let defaultDir: Vector3;
-
-                    if (boneName.includes("親指")) {
-                        defaultDir = new Vector3(-1, side === "left" ? -1 : 1, 0).normalize(); // Thumb default direction
-                    } else {
-                        defaultDir = new Vector3(0, 0, side === "left" ? -1 : 1).normalize(); // Other fingers default direction
-                    }
-
-                    const rotation = defaultDir.scale(rotationAngle);
-
-                    bone.setRotationQuaternion(
-                        Quaternion.Slerp(
-                            bone.rotationQuaternion || new Quaternion(),
-                            Quaternion.FromEulerAngles(rotation.x, rotation.y, rotation.z),
-                            this.lerpFactor
-                        ),
-                        Space.LOCAL
-                    );
-                }
-            });
-        });
+        return quatFromUnitVectors(defaultDir, localArmDir)
     }
 
-
-    calculateHeadRotation(mainBody: NormalizedLandmark[] | null, upperBodyRotation: Quaternion): Quaternion {
-        const nose = this.getKeyPoint(mainBody, "nose", "face")
-        const leftShoulder = this.getKeyPoint(mainBody, "left_shoulder", "pose")
-        const rightShoulder = this.getKeyPoint(mainBody, "right_shoulder", "pose")
-
-
-        if (nose && leftShoulder && rightShoulder) {
-            const neckPos = leftShoulder.add(rightShoulder).scale(0.5)
-            const headDir = nose.subtract(neckPos).normalize()
-
-            const upperBodyRotationMatrix = new Matrix()
-            Matrix.FromQuaternionToRef(upperBodyRotation, upperBodyRotationMatrix)
-
-            const localHeadDir = Vector3.TransformNormal(headDir, upperBodyRotationMatrix.invert())
-
-            const forwardDir = new Vector3(localHeadDir.x, 0, localHeadDir.z).normalize()
-
-            const tiltAngle = Math.atan2(-localHeadDir.y, forwardDir.length())
-
-            const tiltOffset = -Math.PI / 9
-            const adjustedTiltAngle = tiltAngle + tiltOffset
-
-            const horizontalQuat = Quaternion.FromLookDirectionLH(forwardDir, Vector3.Up())
-
-            const tiltQuat = Quaternion.RotationAxis(Vector3.Right(), adjustedTiltAngle)
-
-            const combinedQuat = horizontalQuat.multiply(tiltQuat)
-            return combinedQuat
-        }
-        return new Quaternion()
-    }
-    private calculateWristRotation(
-        wrist: Vector3,
-        pinkyFinger: Vector3,
-        lowerArmRotation: Quaternion,
-        isRight: boolean
-    ): Quaternion {
-        const wristDir = pinkyFinger.subtract(wrist).normalize()
-        wristDir.y *= -1
-        const lowerArmRotationMatrix = new Matrix()
-        Matrix.FromQuaternionToRef(lowerArmRotation, lowerArmRotationMatrix)
-        const localWristDir = Vector3.TransformNormal(wristDir, lowerArmRotationMatrix.invert())
-        const defaultDir = new Vector3(!isRight ? 1 : -1, -1, 0).normalize()
-        return Quaternion.FromUnitVectorsToRef(defaultDir, localWristDir, new Quaternion())
-
-    }
+    /**
+     * Direct port of the original calculateElbowRotation.
+     */
     private calculateElbowRotation(
-        upperBodyRotation: Quaternion,
-        elbow: Vector3,
-        wrist: Vector3,
-        isRight: boolean
-    ): Quaternion {
+        upperBodyRot: THREE.Quaternion,
+        elbow: THREE.Vector3,
+        wrist: THREE.Vector3,
+        isRight: boolean,
+    ): THREE.Quaternion {
+        const lowerArmDir = wrist.clone().sub(elbow).normalize()
+        const localLowerArmDir = toLocalSpace(lowerArmDir, upperBodyRot)
 
-        const lowerArmDir = wrist.subtract(elbow).normalize()
-        lowerArmDir.y *= -1
+        const defaultDir = new THREE.Vector3(isRight ? -1 : 1, -1, 0).normalize()
 
-        const upperArmRotationMatrix = new Matrix()
-        Matrix.FromQuaternionToRef(upperBodyRotation, upperArmRotationMatrix)
-
-        const localLowerArmDir = Vector3.TransformNormal(lowerArmDir, upperArmRotationMatrix.invert())
-
-        const defaultDir = new Vector3(!isRight ? 1 : -1, -1, 0).normalize()
-
-        const rotationQuaternion = Quaternion.FromUnitVectorsToRef(defaultDir, localLowerArmDir, new Quaternion())
-
-        return rotationQuaternion
-
+        return quatFromUnitVectors(defaultDir, localLowerArmDir)
     }
+
+    /**
+     * Direct port of the original calculateWristRotation.
+     */
+    private calculateWristRotation(
+        wrist: THREE.Vector3,
+        pinkyOrThumbMcp: THREE.Vector3,
+        lowerArmRot: THREE.Quaternion,
+        isRight: boolean,
+    ): THREE.Quaternion {
+        const wristDir = pinkyOrThumbMcp.clone().sub(wrist).normalize()
+        const localWristDir = toLocalSpace(wristDir, lowerArmRot)
+
+        const defaultDir = new THREE.Vector3(isRight ? -1 : 1, -1, 0).normalize()
+
+        return quatFromUnitVectors(defaultDir, localWristDir)
+    }
+
+    // ── Leg rotation ─────────────────────────────────────────────────────────
+
+    /**
+     * Returns [hipRotation, footRotation] — same two-value tuple as the original.
+     * (Knee is not a separate output in the original either.)
+     */
     private calculateLegRotation(
-        mainBody: NormalizedLandmark[],
-        hipLandmark: string,
-        kneeLandmark: string,
-        ankleLandmark: string,
-        lowerBodyRot: Quaternion
-    ): [Quaternion, Quaternion] {
-        const hip = this.getKeyPoint(mainBody, hipLandmark, "pose");
-        const knee = this.getKeyPoint(mainBody, kneeLandmark, "pose");
-        const ankle = this.getKeyPoint(mainBody, ankleLandmark, "pose");
+        landmarks: NormalizedLandmark[],
+        hipKey: string,
+        kneeKey: string,
+        ankleKey: string,
+        lowerBodyRot: THREE.Quaternion,
+    ): [THREE.Quaternion, THREE.Quaternion] {
+        const hip   = landmarks[poseKeypoints[hipKey   as keyof typeof poseKeypoints]]
+        const knee  = landmarks[poseKeypoints[kneeKey  as keyof typeof poseKeypoints]]
+        const ankle = landmarks[poseKeypoints[ankleKey as keyof typeof poseKeypoints]]
 
         if (!hip || !knee || !ankle) {
-            return [Quaternion.Identity(), Quaternion.Identity()];
+            return [new THREE.Quaternion(), new THREE.Quaternion()]
         }
 
-        // Improved filtering with adaptive parameters
-        const hipFilter = new OneEuroVectorFilter(0, Vector3.Zero(), Vector3.Zero(), 0.7, 0.15);
-        const kneeFilter = new OneEuroVectorFilter(0, Vector3.Zero(), Vector3.Zero(), 0.7, 0.15);
-        const ankleFilter = new OneEuroVectorFilter(0, Vector3.Zero(), Vector3.Zero(), 0.7, 0.15);
+        const hipVec   = lmToVec3(hip)
+        const kneeVec  = lmToVec3(knee)
+        const ankleVec = lmToVec3(ankle)
 
-        const filteredHip = hipFilter.next(Date.now(), hip);
-        const filteredKnee = kneeFilter.next(Date.now(), knee);
-        const filteredAnkle = ankleFilter.next(Date.now(), ankle);
-        const hipRotation = this.calculateHipRotation(lowerBodyRot, filteredHip, filteredKnee);
-        const footRotation = this.calculateFootRotation(filteredHip, filteredAnkle, hipRotation);
+        const hipRot  = this.calculateHipRotation(lowerBodyRot, hipVec, kneeVec)
+        const footRot = this.calculateFootRotation(hipVec, ankleVec, hipRot)
 
-        return [hipRotation, footRotation];
+        return [hipRot, footRot]
     }
 
+    /**
+     * Direct port of the original calculateHipRotation.
+     * legDir = knee − hip, Y already flipped by lmToVec3, then into lower-body local space.
+     * Euler angles are clamped to human limits, then converted to a YawPitchRoll quaternion.
+     */
     private calculateHipRotation(
-        lowerBodyRot: Quaternion,
-        hip: Vector3,
-        knee: Vector3
-    ): Quaternion {
-        // Leg direction
-        const legDir = knee.subtract(hip).normalize();
-        legDir.y *= -1;
+        lowerBodyRot: THREE.Quaternion,
+        hip: THREE.Vector3,
+        knee: THREE.Vector3,
+    ): THREE.Quaternion {
+        const legDir = knee.clone().sub(hip).normalize()
+        // Bring into lower-body local space
+        const local = toLocalSpace(legDir, lowerBodyRot)
 
-        // Conversion to local coordinates
-        const lowerBodyRotationMatrix = new Matrix();
-        Matrix.FromQuaternionToRef(lowerBodyRot, lowerBodyRotationMatrix);
-        const localLegDir = Vector3.TransformNormal(legDir, lowerBodyRotationMatrix.invert());
-        // Calculation of Euler angles
-        const angles = new Vector3();
-        // Hip flexion/extension angle (X)
-        angles.x = Vector3.GetAngleBetweenVectors(
-            new Vector3(localLegDir.x, 0, localLegDir.z),
-            new Vector3(0, 0, 1),
-            Vector3.Up()
-        );
-        angles.x = clamp(angles.x, HUMAN_LIMITS.HIP_X[0], HUMAN_LIMITS.HIP_X[1]);
-
-        // Hip abduction angle (Y)
-        angles.y = Math.atan2(localLegDir.x, localLegDir.z);
-        angles.y = clamp(angles.y, HUMAN_LIMITS.HIP_Y[0], HUMAN_LIMITS.HIP_Y[1]);
-
-        // Hip rotation angle inward/outward (Z)
-        angles.z = Math.atan2(localLegDir.y, Math.sqrt(localLegDir.x * localLegDir.x + localLegDir.z * localLegDir.z));
-        angles.z = clamp(angles.z, HUMAN_LIMITS.HIP_Z[0], HUMAN_LIMITS.HIP_Z[1]);
-
-        // Creating a quaternion from Euler angles
-        return Quaternion.RotationYawPitchRoll(angles.y, angles.x, angles.z);
-    }
-
-    private calculateFootRotation(
-        hip: Vector3,
-        ankle: Vector3,
-        hipRotation: Quaternion
-    ): Quaternion {
-        const footDir = ankle.subtract(hip).normalize();
-        footDir.y *= -1;
-        const hipRotationMatrix = new Matrix();
-        Matrix.FromQuaternionToRef(hipRotation, hipRotationMatrix);
-        const localFootDir = Vector3.TransformNormal(footDir, hipRotationMatrix.invert());
-        const defaultDir = new Vector3(0, 0, 1);
-        const angles = new Vector3();
-        angles.y = Vector3.GetAngleBetweenVectors(
-            new Vector3(localFootDir.x, 0, localFootDir.z),
-            defaultDir,
-            Vector3.Up()
-        );
-        angles.y = clamp(angles.y, HUMAN_LIMITS.KNEE_Y[0], HUMAN_LIMITS.KNEE_Y[1]);
-        return Quaternion.RotationYawPitchRoll(0, angles.y, 0);
-    }
-    private calculateArmRotation(
-        mainBody: NormalizedLandmark[],
-        handKeypoints: NormalizedLandmark[],
-        bodyRot: { upperBodyRot: Quaternion, lowerBodyRot: Quaternion },
-        shoulderLandmark: string,
-        elbowLandmark: string,
-        wristLandmark: string,
-        isRight: boolean
-    ): [Quaternion, Quaternion, Quaternion] {
-        const shoulder = this.getKeyPoint(mainBody, shoulderLandmark, "pose");
-        const elbow = this.getKeyPoint(mainBody, elbowLandmark, "pose");
-        const wrist = this.getKeyPoint(mainBody, wristLandmark, "pose");
-        const fingerhand = this.getKeyPoint(handKeypoints, "thumb_mcp", "hand");
-        var armFilter = new KalmanVectorFilter(0.1, 3);
-
-        const filteredShoulder = armFilter.next(Date.now(), shoulder!);
-        const filteredElbow = armFilter.next(Date.now(), elbow!);
-        const filteredWrist = armFilter.next(Date.now(), wrist!);
-        const shoulderRot = !shoulder || !elbow ? new Quaternion() : this.calculateShoulderRotation(
-            filteredShoulder,
-            filteredElbow,
-            bodyRot.upperBodyRot,
-            isRight
-        );
-        const elbowRot = !elbow || !wrist ? new Quaternion() : this.calculateElbowRotation(
-            bodyRot.upperBodyRot,
-            filteredElbow,
-            filteredWrist,
-            isRight
-        );
-        const wristRot = !wrist || !fingerhand ? new Quaternion() : this.calculateWristRotation(
-            filteredWrist,
-            fingerhand,
-            bodyRot.lowerBodyRot,
-            isRight
+        const angleX = clamp(
+            Math.atan2(local.z, Math.sqrt(local.x * local.x + local.y * local.y)),
+            HUMAN_LIMITS.HIP_X[0], HUMAN_LIMITS.HIP_X[1],
         )
-        return [shoulderRot, elbowRot, wristRot];
-    }
-    private calculateShoulderRotation(
-        shoulder: Vector3,
-        elbow: Vector3,
-        upperBodyRotation: Quaternion,
-        isRight: boolean
-    ): Quaternion {
-        const armDir = elbow.subtract(shoulder).normalize()
-        armDir.y *= -1;
-        const upperBodyRotationMatrix = new Matrix()
-        Matrix.FromQuaternionToRef(upperBodyRotation, upperBodyRotationMatrix)
+        const angleY = clamp(
+            Math.atan2(local.x, local.z),
+            HUMAN_LIMITS.HIP_Y[0], HUMAN_LIMITS.HIP_Y[1],
+        )
+        const angleZ = clamp(
+            Math.atan2(local.y, Math.sqrt(local.x * local.x + local.z * local.z)),
+            HUMAN_LIMITS.HIP_Z[0], HUMAN_LIMITS.HIP_Z[1],
+        )
 
-        const localArmDir = Vector3.TransformNormal(armDir, upperBodyRotationMatrix.invert())
-
-        const defaultDir = new Vector3(!isRight ? 1 : -1, -1, 0).normalize()
-
-        const rotationQuaternion = Quaternion.FromUnitVectorsToRef(defaultDir, localArmDir, new Quaternion())
-
-        return rotationQuaternion
-
-    }
-    private calculateLowerBodyRotation(mainBody: NormalizedLandmark[]): Quaternion {
-        const leftVec = this.getKeyPoint(mainBody, "left_hip", "pose");
-        const rightVec = this.getKeyPoint(mainBody, "right_hip", "pose");
-        const leftHip = new OneEuroVectorFilter(0, Vector3.Zero(), Vector3.Zero(), 0.5, 0.1).next(Date.now(), leftVec!)
-        const rightHip = new OneEuroVectorFilter(0, Vector3.Zero(), Vector3.Zero(), 0.5, 0.1).next(Date.now(), rightVec!)
-        if (leftHip && rightHip) {
-            const hipDir = leftHip.subtract(rightHip).normalize()
-            hipDir.y *= -1
-            const defaultDir = new Vector3(1, 0, 0)
-            const hipRotation = Quaternion.FromUnitVectorsToRef(defaultDir, hipDir, new Quaternion())
-            return hipRotation
-        }
-        return new Quaternion()
-    }
-    private updateEyeMovement(faceLandmarks: NormalizedLandmark[]): void {
-        const leftEyeIris = this.getKeyPoint(faceLandmarks, "left_eye_iris", "face");
-        const rightEyeIris = this.getKeyPoint(faceLandmarks, "right_eye_iris", "face");
-        const leftEyeCenter = this.getKeyPoint(faceLandmarks, "left_eye", "face");
-        const rightEyeCenter = this.getKeyPoint(faceLandmarks, "right_eye", "face");
-
-        if (!leftEyeIris || !rightEyeIris || !leftEyeCenter || !rightEyeCenter) return;
-
-        // Processing the left eye
-        const leftDirection = leftEyeIris.subtract(leftEyeCenter).normalize();
-        const leftRotation = Quaternion.RotationYawPitchRoll(
-            leftDirection.x * 0.5,
-            leftDirection.y * 0.5,
-            0
-        );
-        this.setRotation(MMDModelBones.LeftEye, leftRotation);
-
-        // Processing the right eye
-        const rightDirection = rightEyeIris.subtract(rightEyeCenter).normalize();
-        const rightRotation = Quaternion.RotationYawPitchRoll(
-            rightDirection.x * 0.5,
-            rightDirection.y * 0.5,
-            0
-        );
-        this.setRotation(MMDModelBones.RightEye, rightRotation);
-    }
-    calculateUpperBodyRotation(mainBody: NormalizedLandmark[]): Quaternion {
-        const leftShoulder = this.getKeyPoint(mainBody, "left_shoulder", "pose")
-        const rightShoulder = this.getKeyPoint(mainBody, "right_shoulder", "pose")
-
-        if (leftShoulder && rightShoulder) {
-            const filteredLeft = new KalmanVectorFilter(0.1, 3).next(Date.now(), leftShoulder!);
-            const filteredRight = new KalmanVectorFilter(0.1, 3).next(Date.now(), rightShoulder!);
-            const spineDir = filteredLeft.subtract(filteredRight).normalize()
-            spineDir.y *= -1
-            const defaultDir = new Vector3(1, 0, 0)
-
-            // Calculate rotation from default to spine direction
-            const spineRotation = Quaternion.FromUnitVectorsToRef(defaultDir, spineDir, new Quaternion())
-
-            // Calculate bend
-            const shoulderCenter = Vector3.Center(filteredLeft, filteredRight)
-            const hipCenter = new Vector3(0, 0, 0)
-            const bendDir = shoulderCenter.subtract(hipCenter).normalize()
-            bendDir.y *= -1
-            const bendAngle = Math.acos(Vector3.Dot(bendDir, Vector3.Up()))
-            const bendAxis = Vector3.Cross(Vector3.Up(), bendDir).normalize()
-            const bendRotation = Quaternion.RotationAxis(bendAxis, bendAngle)
-
-            // Combine spine rotation and bend
-            return spineRotation.multiply(bendRotation)
-        }
-        return new Quaternion()
-    }
-    moveFoot(side: "right" | "left", bodyLand: NormalizedLandmark[], scale: number = 10, yOffset: number = 7) {
-        const ankle = this.getKeyPoint(bodyLand, `${side}_ankle`, "pose")
-        const bone = this.searchBone(`${side === "right" ? "右" : "左"}足ＩＫ`)
-        if (ankle && bone) {
-            const targetPosition = new Vector3(ankle.x * scale, -ankle.y * scale + yOffset, ankle.z * scale)
-            bone.position = Vector3.Lerp(bone.position, targetPosition, this.lerpFactor)
-        }
-
+        // Matches Quaternion.RotationYawPitchRoll(angleY, angleX, angleZ)
+        return new THREE.Quaternion().setFromEuler(
+            new THREE.Euler(angleX, angleY, angleZ, 'YXZ'),
+        )
     }
 
-    exportToGLTF(fileName: string = "akira_animation.gltf"): Blob {
-        if (!this._Model || this.keyframes.length === 0) {
-            throw new Error("Модель не инициализирована или нет кадров анимации");
-        }
-
-        // Preparing data for the buffers
-        const buffers: { data: Uint8Array, byteOffset: number }[] = [];
-        let totalBufferSize = 0;
-
-        // Helper function for adding data to the buffer with 4-byte alignment.
-        const addToBuffer = (data: Uint8Array): number => {
-            const byteOffset = totalBufferSize;
-
-            // Adding data
-            buffers.push({ data, byteOffset });
-            totalBufferSize += data.byteLength;
-
-            // Alignment to 4 bytes
-            const padding = (4 - (totalBufferSize % 4)) % 4;
-            if (padding > 0) {
-                buffers.push({ data: new Uint8Array(padding), byteOffset: totalBufferSize });
-                totalBufferSize += padding;
-            }
-
-            return byteOffset;
-        };
-
-        // Create the basic glTF structure
-        const gltf: any = {
-            asset: {
-                version: "2.0",
-                generator: "BISL Motion Exporter",
-                copyright: "BISL Motion Capture"
-            },
-            scene: 0,
-            scenes: [{
-                nodes: [0]
-            }],
-            nodes: [{
-                name: "BISLRoot",
-                children: [1]
-            }],
-            meshes: [],
-            animations: [],
-            skins: [],
-            accessors: [],
-            bufferViews: [],
-            buffers: [{
-                byteLength: 0,
-                uri: "data:application/octet-stream;base64,"
-            }],
-            materials: [{
-                name: "BoneMaterial",
-                pbrMetallicRoughness: {
-                    baseColorFactor: [1.0, 0.0, 0.0, 1.0],
-                    metallicFactor: 0.0,
-                    roughnessFactor: 1.0
-                }
-            }]
-        };
-
-        // Find the root bone
-        const rootBone = this.searchBone(MMDModelBones.RootBone);
-        if (!rootBone) {
-            throw new Error("Корневая кость не найдена");
-        }
-
-        // Create the root node of the skeleton
-        gltf.nodes.push({
-            name: MMDModelBones.RootBone,
-            translation: [rootBone.position.x, rootBone.position.y, rootBone.position.z],
-            rotation: [
-                rootBone.rotationQuaternion.x,
-                rootBone.rotationQuaternion.y,
-                rootBone.rotationQuaternion.z,
-                rootBone.rotationQuaternion.w
-            ],
-            children: []
-        });
-
-        // Map for tracking node indices by bone name
-        const nodeIndices = new Map<string, number>();
-        nodeIndices.set(MMDModelBones.RootBone, 1); // Root bone index
-
-        // Bone hierarchy for MMD model
-        const boneHierarchy: Record<string, string[]> = {
-            [MMDModelBones.RootBone]: [MMDModelBones.LowerBody, MMDModelBones.LeftFootIK, MMDModelBones.RightFootIK],
-            [MMDModelBones.LowerBody]: [MMDModelBones.UpperBody, MMDModelBones.LeftHip, MMDModelBones.RightHip],
-            [MMDModelBones.UpperBody]: [MMDModelBones.Neck, MMDModelBones.LeftArm, MMDModelBones.RightArm],
-            [MMDModelBones.Neck]: [MMDModelBones.Head],
-            [MMDModelBones.Head]: [MMDModelBones.LeftEye, MMDModelBones.RightEye],
-            [MMDModelBones.LeftArm]: [MMDModelBones.LeftElbow],
-            [MMDModelBones.RightArm]: [MMDModelBones.RightElbow],
-            [MMDModelBones.LeftElbow]: [MMDModelBones.LeftWrist],
-            [MMDModelBones.RightElbow]: [MMDModelBones.RightWrist],
-            [MMDModelBones.LeftHip]: [MMDModelBones.LeftKnee],
-            [MMDModelBones.RightHip]: [MMDModelBones.RightKnee],
-            [MMDModelBones.LeftKnee]: [MMDModelBones.LeftAnkle],
-            [MMDModelBones.RightKnee]: [MMDModelBones.RightAnkle]
-        };
-
-        // Recursive function to add bones to the hierarchy
-        const addBoneNodes = (parentBoneName: string) => {
-            const childBones = boneHierarchy[parentBoneName] || [];
-            const parentNodeIndex = nodeIndices.get(parentBoneName)!;
-            const childIndices: number[] = [];
-
-            for (const childBoneName of childBones) {
-                const bone = this.searchBone(childBoneName);
-                if (!bone) continue;
-
-                // Create a node for the bone
-                const nodeIndex = gltf.nodes.length;
-                nodeIndices.set(childBoneName, nodeIndex);
-                childIndices.push(nodeIndex);
-
-                gltf.nodes.push({
-                    name: childBoneName,
-                    translation: [bone.position.x, bone.position.y, bone.position.z],
-                    rotation: [
-                        bone.rotationQuaternion.x,
-                        bone.rotationQuaternion.y,
-                        bone.rotationQuaternion.z,
-                        bone.rotationQuaternion.w
-                    ],
-                    children: []
-                });
-
-                // Recursively add child bones
-                addBoneNodes(childBoneName);
-            }
-
-            // Add the indices of the child bones to the parent bone.
-            if (childIndices.length > 0) {
-                gltf.nodes[parentNodeIndex].children = childIndices;
-            }
-        };
-
-        // Add all bones, starting with the root bone.
-        addBoneNodes(MMDModelBones.RootBone);
-
-        // Adding finger bones
-        const fingerBonePatterns = [
-            { parent: MMDModelBones.LeftWrist, pattern: "左親指" },
-            { parent: MMDModelBones.LeftWrist, pattern: "左人指" },
-            { parent: MMDModelBones.LeftWrist, pattern: "左中指" },
-            { parent: MMDModelBones.LeftWrist, pattern: "左薬指" },
-            { parent: MMDModelBones.LeftWrist, pattern: "左小指" },
-            { parent: MMDModelBones.RightWrist, pattern: "右親指" },
-            { parent: MMDModelBones.RightWrist, pattern: "右人指" },
-            { parent: MMDModelBones.RightWrist, pattern: "右中指" },
-            { parent: MMDModelBones.RightWrist, pattern: "右薬指" },
-            { parent: MMDModelBones.RightWrist, pattern: "右小指" }
-        ];
-
-        for (const { parent, pattern } of fingerBonePatterns) {
-            if (!nodeIndices.has(parent)) continue;
-
-            const parentNodeIndex = nodeIndices.get(parent)!;
-            const fingerBones = Array.from(this.boneMap.entries())
-                .filter(([name]) => name.startsWith(pattern))
-                .sort((a, b) => {
-                    // Sorting by the hierarchy of finger joints (from base to tip)
-                    const aHasJoint1 = a[0].includes("１");
-                    const aHasJoint2 = a[0].includes("２");
-                    const aHasJoint3 = a[0].includes("３");
-                    const bHasJoint1 = b[0].includes("１");
-                    const bHasJoint2 = b[0].includes("２");
-                    const bHasJoint3 = b[0].includes("３");
-
-                    if (!aHasJoint1 && !aHasJoint2 && !aHasJoint3) return -1;
-                    if (!bHasJoint1 && !bHasJoint2 && !bHasJoint3) return 1;
-                    if (aHasJoint1 && !bHasJoint1) return 1;
-                    if (!aHasJoint1 && bHasJoint1) return -1;
-                    if (aHasJoint2 && !bHasJoint2) return 1;
-                    if (!aHasJoint2 && bHasJoint2) return -1;
-                    if (aHasJoint3 && !bHasJoint3) return 1;
-                    if (!aHasJoint3 && bHasJoint3) return -1;
-                    return 0;
-                });
-
-            if (fingerBones.length === 0) continue;
-
-            let previousNodeIndex = parentNodeIndex;
-            for (const [name, bone] of fingerBones) {
-                const nodeIndex = gltf.nodes.length;
-                nodeIndices.set(name, nodeIndex);
-
-                gltf.nodes.push({
-                    name: name,
-                    translation: [bone.position.x, bone.position.y, bone.position.z],
-                    rotation: [
-                        bone.rotationQuaternion.x,
-                        bone.rotationQuaternion.y,
-                        bone.rotationQuaternion.z,
-                        bone.rotationQuaternion.w
-                    ]
-                });
-
-                // Add the bone as a child to the previous bone.
-                if (!gltf.nodes[previousNodeIndex].children) {
-                    gltf.nodes[previousNodeIndex].children = [];
-                }
-                gltf.nodes[previousNodeIndex].children.push(nodeIndex);
-
-                previousNodeIndex = nodeIndex;
-            }
-        }
-
-        // Creating a skin for skeletal animation
-        const joints: number[] = [];
-        const jointNames: string[] = [];
-
-        // We collect all the skeleton nodes.
-        for (const [boneName, nodeIndex] of nodeIndices.entries()) {
-            joints.push(nodeIndex);
-            jointNames.push(boneName);
-        }
-
-        // Create inverse transformation matrices
-        const inverseBindMatricesData = new Float32Array(joints.length * 16);
-
-        // We fill it with identity matrices (for simplicity)
-        for (let i = 0; i < joints.length; i++) {
-            const offset = i * 16;
-            inverseBindMatricesData[offset + 0] = 1;
-            inverseBindMatricesData[offset + 5] = 1;
-            inverseBindMatricesData[offset + 10] = 1;
-            inverseBindMatricesData[offset + 15] = 1;
-        }
-
-        // Add inverse matrix data to the buffer
-        const inverseBindMatricesBufferOffset = addToBuffer(new Uint8Array(inverseBindMatricesData.buffer));
-
-        // Create a buffer view and accessor for inverse matrices
-        const inverseBindMatricesBufferViewIndex = gltf.bufferViews.length;
-        gltf.bufferViews.push({
-            buffer: 0,
-            byteOffset: inverseBindMatricesBufferOffset,
-            byteLength: inverseBindMatricesData.byteLength
-        });
-
-        const inverseBindMatricesAccessorIndex = gltf.accessors.length;
-        gltf.accessors.push({
-            bufferView: inverseBindMatricesBufferViewIndex,
-            componentType: 5126, // FLOAT
-            count: joints.length,
-            type: "MAT4"
-        });
-
-        // Creating a skin
-        const skinIndex = gltf.skins ? gltf.skins.length : 0;
-        if (!gltf.skins) gltf.skins = [];
-
-        gltf.skins.push({
-            inverseBindMatrices: inverseBindMatricesAccessorIndex,
-            joints: joints,
-            name: "BISLSkeleton"
-        });
-
-        // Create simple meshes for visualizing the bones.
-        for (let nodeIndex = 1; nodeIndex < gltf.nodes.length; nodeIndex++) {
-            const meshIndex = gltf.meshes.length;
-            const nodeName = gltf.nodes[nodeIndex].name;
-
-            // Find the parent node
-            let parentNodeIndex = -1;
-            for (let i = 0; i < gltf.nodes.length; i++) {
-                if (gltf.nodes[i].children && gltf.nodes[i].children.includes(nodeIndex)) {
-                    parentNodeIndex = i;
-                    break;
-                }
-            }
-
-            if (parentNodeIndex !== -1) {
-                // Create a mesh for the line between the parent and current bone.
-                const parentPosition = gltf.nodes[parentNodeIndex].translation || [0, 0, 0];
-                const currentPosition = gltf.nodes[nodeIndex].translation || [0, 0, 0];
-
-                // We increase the scale of the fingers so that they are further away from the body.
-                let scaleFactor = 1.0;
-                let isExtremity = false;
-
-                // We check if this is part of a limb that needs to be moved away from the body.
-                if (nodeName.includes("指") || nodeName.includes("親指")) {
-                    // This is a finger bone.
-                    scaleFactor = 10.0; // Increased by 5.0 to 10.0
-                    isExtremity = true;
-
-                    // Adjusting the finger position relative to the parent bone
-                    if (parentNodeIndex !== -1) {
-                        const parentName = gltf.nodes[parentNodeIndex].name;
-                        if (parentName === MMDModelBones.LeftWrist || parentName === MMDModelBones.RightWrist) {
-                            // For fingers attached to the wrist, increase the offset.
-                            const wristDir = nodeName.startsWith("左") ? [-1, 0, 0] : [1, 0, 0];
-                            currentPosition[0] = parentPosition[0] + wristDir[0] * 6.0; // Increased by 4.0 to 6.0
-                            currentPosition[1] = parentPosition[1] + wristDir[1] * 0.5;
-                            currentPosition[2] = parentPosition[2] + 2.0; // Increased to bring it forward
-                            // Update the position in the node
-                            gltf.nodes[nodeIndex].translation = currentPosition;
-                        }
-                    }
-                }
-                // Adjusting the elbow positions for better visualization.
-                else if (nodeName === MMDModelBones.LeftElbow || nodeName === MMDModelBones.RightElbow) {
-                    scaleFactor = 3.0; // Increased by 2.0 to 3.0
-                    isExtremity = true;
-
-                    // Move your elbows much further away from your body.
-                    const sideDir = nodeName === MMDModelBones.LeftElbow ? [-1, 0, 0] : [1, 0, 0];
-                    currentPosition[0] = parentPosition[0] + sideDir[0] * 10.0; // Increased by 6.0 to 10.0
-                    currentPosition[1] = parentPosition[1] + 1.0; // Raise your elbows
-                    currentPosition[2] = parentPosition[2] + 2.0; // Move to the front
-
-                    gltf.nodes[nodeIndex].translation = currentPosition;
-                }
-                // Adjusting the legs for better visualization.
-                else if (nodeName === MMDModelBones.LeftKnee || nodeName === MMDModelBones.RightKnee) {
-                    scaleFactor = 3.0; // Increased by 2.0 to 3.0
-                    isExtremity = true;
-
-                    // We move the knees aside for better visibility.
-                    const sideDir = nodeName === MMDModelBones.LeftKnee ? [-1.5, 0, 0] : [1.5, 0, 0];
-                    currentPosition[0] = parentPosition[0] + sideDir[0] * 5.0; // Increased by 3.0 to 5.0
-                    currentPosition[1] = parentPosition[1] - 12.0; // Lower the knees further (from 7.0 to 12.0)
-                    currentPosition[2] = parentPosition[2] + 3.0; // We are moving it significantly forward.
-
-                    gltf.nodes[nodeIndex].translation = currentPosition;
-
-                    // Completely override the knee rotation for a realistic stance.
-                    const isLeft = nodeName === MMDModelBones.LeftKnee;
-                    gltf.nodes[nodeIndex].rotation = [
-                        0.2, // It was 0.15 (X) -> now Y (knee flexion)
-                        0.15 * (isLeft ? -1 : 1), // It was Y (0.2) -> now X (deviation to the side)
-                        0.1 * (isLeft ? 1 : -1), // Rotation around the Z-axis for a natural stance
-                        0.96 // Normalized W component of the quaternion
-                    ];
-                }
-                else if (nodeName === MMDModelBones.LeftAnkle || nodeName === MMDModelBones.RightAnkle) {
-                    scaleFactor = 3.0;
-                    isExtremity = true;
-
-                    // We move the ankles aside for better visibility.
-                    const sideDir = nodeName === MMDModelBones.LeftAnkle ? [-1.5, 0, 0] : [1.5, 0, 0];
-                    currentPosition[0] = parentPosition[0] + sideDir[0] * 2.0;
-                    currentPosition[1] = parentPosition[1] - 5.0;
-                    currentPosition[2] = parentPosition[2] + 6.0;
-
-                    gltf.nodes[nodeIndex].translation = currentPosition;
-
-                    // Completely override the ankle rotation for a natural stance.
-                    const isLeft = nodeName === MMDModelBones.LeftAnkle;
-                    gltf.nodes[nodeIndex].rotation = [
-                        0.05 * (isLeft ? -1 : 1), // It was 0.25 (X) -> now Y (horizontal rotation)
-                        0.25, // It was 0.05 (Y) -> now X (foot angle downwards)
-                        0.15 * (isLeft ? -1 : 1), // Rotation around the Z-axis (outward rotation of the foot)
-                        0.95 // Normalized W component of the quaternion
-                    ];
-                }
-                else if (nodeName === MMDModelBones.LeftHip || nodeName === MMDModelBones.RightHip) {
-                    scaleFactor = 3.0;
-                    isExtremity = true;
-
-                    // Spread your hips wider
-                    const sideDir = nodeName === MMDModelBones.LeftHip ? [-1, 0, 0] : [1, 0, 0];
-                    currentPosition[0] = parentPosition[0] + sideDir[0] * 8.0;
-                    currentPosition[1] = parentPosition[1] - 5.0;
-                    currentPosition[2] = parentPosition[2] + 1.5;
-
-                    gltf.nodes[nodeIndex].translation = currentPosition;
-
-                    // Completely override the hip rotation for a realistic stance.
-                    const isLeft = nodeName === MMDModelBones.LeftHip;
-                    gltf.nodes[nodeIndex].rotation = [
-                        0.15, // It was 0.1 (X) -> now Y (forward rotation)
-                        0.1 * (isLeft ? -1 : 1), // It was 0.15 (Y) -> now X (hip rotation)
-                        0.1 * (isLeft ? 1 : -1), // Rotate "outward" along Z
-                        0.97 // Normalized W component of the quaternion
-                    ];
-                }
-                // Improving hand position
-                else if (nodeName === MMDModelBones.LeftWrist || nodeName === MMDModelBones.RightWrist) {
-                    scaleFactor = 3.0; // Increased by 2.0 to 3.0
-                    isExtremity = true;
-
-                    // Move the wrists away from the elbows.
-                    const sideDir = nodeName === MMDModelBones.LeftWrist ? [-1, 0, 0] : [1, 0, 0];
-                    currentPosition[0] = parentPosition[0] + sideDir[0] * 8.0; // Increased by 5.0 to 8.0
-                    currentPosition[1] = parentPosition[1] - 1.0; // Slightly below the elbows
-                    currentPosition[2] = parentPosition[2] + 3.0; // We're bringing the wrists forward.
-
-                    gltf.nodes[nodeIndex].translation = currentPosition;
-                }
-                else if (nodeName === MMDModelBones.LeftArm || nodeName === MMDModelBones.RightArm) {
-                    scaleFactor = 3.0; // Increased by 2.0 to 3.0
-                    isExtremity = true;
-
-                    // We spread our shoulders wider.
-                    const sideDir = nodeName === MMDModelBones.LeftArm ? [-1, 0, 0] : [1, 0, 0];
-                    currentPosition[0] = parentPosition[0] + sideDir[0] * 8.0; // Increased by 5.0 to 8.0
-                    currentPosition[1] = parentPosition[1] + 1.0; // We raise our shoulders
-                    currentPosition[2] = parentPosition[2] + 1.0; // A slight shift forward
-
-                    gltf.nodes[nodeIndex].translation = currentPosition;
-                }
-
-                // Positions for the line (start and end)
-                const linePositions = new Float32Array([
-                    parentPosition[0], parentPosition[1], parentPosition[2],
-                    currentPosition[0], currentPosition[1], currentPosition[2]
-                ]);
-
-                // We select the line color depending on the type of bone.
-                let materialIndex = 0; // Base material (red by default)
-
-                // If we don't have enough materials, we create them.
-                if (gltf.materials.length === 1) {
-                    // Adding materials of different colors
-                    gltf.materials.push({
-                        name: "ArmMaterial",
-                        pbrMetallicRoughness: {
-                            baseColorFactor: [0.0, 0.7, 1.0, 1.0], // Blue for hands
-                            metallicFactor: 0.0,
-                            roughnessFactor: 1.0
-                        }
-                    });
-
-                    gltf.materials.push({
-                        name: "LegMaterial",
-                        pbrMetallicRoughness: {
-                            baseColorFactor: [0.0, 1.0, 0.3, 1.0], // Green for the legs
-                            metallicFactor: 0.0,
-                            roughnessFactor: 1.0
-                        }
-                    });
-
-                    gltf.materials.push({
-                        name: "FingerMaterial",
-                        pbrMetallicRoughness: {
-                            baseColorFactor: [1.0, 0.7, 0.0, 1.0], // Orange for the fingers
-                            metallicFactor: 0.0,
-                            roughnessFactor: 1.0
-                        }
-                    });
-
-                    gltf.materials.push({
-                        name: "TorsoMaterial",
-                        pbrMetallicRoughness: {
-                            baseColorFactor: [0.8, 0.2, 0.8, 1.0], // Purple for the torso
-                            metallicFactor: 0.0,
-                            roughnessFactor: 1.0
-                        }
-                    });
-                }
-
-                // We select the material depending on the type of bone.
-                if (nodeName.includes("指") || nodeName.includes("親指")) {
-                    materialIndex = 3; // Material for the fingers
-                } else if (nodeName.includes("足") || nodeName === MMDModelBones.LeftKnee ||
-                    nodeName === MMDModelBones.RightKnee || nodeName === MMDModelBones.LeftHip ||
-                    nodeName === MMDModelBones.RightHip) {
-                    materialIndex = 2; // Material for the legs
-                } else if (nodeName.includes("腕") || nodeName === MMDModelBones.LeftElbow ||
-                    nodeName === MMDModelBones.RightElbow || nodeName === MMDModelBones.LeftArm ||
-                    nodeName === MMDModelBones.RightArm || nodeName === MMDModelBones.LeftWrist ||
-                    nodeName === MMDModelBones.RightWrist) {
-                    materialIndex = 1; // Material for the hands
-                } else if (nodeName.includes("体") || nodeName === MMDModelBones.UpperBody ||
-                    nodeName === MMDModelBones.LowerBody) {
-                    materialIndex = 4; // Material for the torso
-                }
-
-                const linePositionsOffset = addToBuffer(new Uint8Array(linePositions.buffer));
-
-                // Making the lines thicker for better visibility
-                // Creating data for a cylindrical line instead of a simple line
-                const cylinderRadius = isExtremity ? 0.2 : 0.1; // Cylinder radius
-                const segments = 8; // Number of segments for the lateral surface
-
-                // Adding a buffer view for the line
-                const positionBufferViewIndex = gltf.bufferViews.length;
-                gltf.bufferViews.push({
-                    buffer: 0,
-                    byteOffset: linePositionsOffset,
-                    byteLength: linePositions.byteLength,
-                    target: 34962 // ARRAY_BUFFER
-                });
-
-                // Add an accessor for the line
-                const positionAccessorIndex = gltf.accessors.length;
-                gltf.accessors.push({
-                    bufferView: positionBufferViewIndex,
-                    componentType: 5126, // FLOAT
-                    count: 2,
-                    type: "VEC3",
-                    min: [
-                        Math.min(parentPosition[0], currentPosition[0]),
-                        Math.min(parentPosition[1], currentPosition[1]),
-                        Math.min(parentPosition[2], currentPosition[2])
-                    ],
-                    max: [
-                        Math.max(parentPosition[0], currentPosition[0]),
-                        Math.max(parentPosition[1], currentPosition[1]),
-                        Math.max(parentPosition[2], currentPosition[2])
-                    ]
-                });
-
-                // Indices for the line
-                const indices = new Uint16Array([0, 1]);
-                const indicesOffset = addToBuffer(new Uint8Array(indices.buffer));
-
-                // Add a buffer view for the indices
-                const indicesBufferViewIndex = gltf.bufferViews.length;
-                gltf.bufferViews.push({
-                    buffer: 0,
-                    byteOffset: indicesOffset,
-                    byteLength: indices.byteLength,
-                    target: 34963 // ELEMENT_ARRAY_BUFFER
-                });
-
-                // Add an accessor for the indices
-                const indicesAccessorIndex = gltf.accessors.length;
-                gltf.accessors.push({
-                    bufferView: indicesBufferViewIndex,
-                    componentType: 5123, // UNSIGNED_SHORT
-                    count: indices.length,
-                    type: "SCALAR",
-                    min: [0],
-                    max: [1]
-                });
-
-                // Create a mesh with a line
-                gltf.meshes.push({
-                    name: `${nodeName}_mesh`,
-                    primitives: [{
-                        attributes: {
-                            POSITION: positionAccessorIndex
-                        },
-                        indices: indicesAccessorIndex,
-                        mode: 1, // LINES
-                        material: materialIndex
-                    }]
-                });
-            } else {
-                // For root bones, we simply create a point.
-                const pointPositions = new Float32Array([0, 0, 0]);
-                const pointPositionsOffset = addToBuffer(new Uint8Array(pointPositions.buffer));
-
-                // Add a buffer view for the point
-                const positionBufferViewIndex = gltf.bufferViews.length;
-                gltf.bufferViews.push({
-                    buffer: 0,
-                    byteOffset: pointPositionsOffset,
-                    byteLength: pointPositions.byteLength,
-                    target: 34962 // ARRAY_BUFFER
-                });
-
-                // Add an accessor for the point.
-                const positionAccessorIndex = gltf.accessors.length;
-                gltf.accessors.push({
-                    bufferView: positionBufferViewIndex,
-                    componentType: 5126, // FLOAT
-                    count: 1,
-                    type: "VEC3",
-                    min: [0, 0, 0],
-                    max: [0, 0, 0]
-                });
-
-                // Create a mesh with a point, and make the point larger.
-                gltf.meshes.push({
-                    name: `${nodeName}_mesh`,
-                    primitives: [{
-                        attributes: {
-                            POSITION: positionAccessorIndex
-                        },
-                        mode: 0, // POINTS
-                        material: 0
-                    }]
-                });
-            }
-
-            // Add a reference to the mesh to the node and link it to the skin.
-            gltf.nodes[nodeIndex].mesh = meshIndex;
-            gltf.nodes[nodeIndex].skin = skinIndex;
-        }
-
-        // Creating the animation
-        const animation: {
-            name: string;
-            channels: Array<{
-                sampler: number;
-                target: {
-                    node: number;
-                    path: string;
-                }
-            }>;
-            samplers: Array<{
-                input: number;
-                output: number;
-                interpolation: string;
-            }>;
-        } = {
-            name: "BISLMotion",
-            channels: [],
-            samplers: []
-        };
-
-        // Add temporary keyframes for animation (30 FPS)
-        const times = new Float32Array(this.keyframes.map((_, i) => i / 30));
-        const timesBufferOffset = addToBuffer(new Uint8Array(times.buffer));
-
-        // Add a buffer view for temporary points
-        const timeBufferViewIndex = gltf.bufferViews.length;
-        gltf.bufferViews.push({
-            buffer: 0,
-            byteOffset: timesBufferOffset,
-            byteLength: times.byteLength
-        });
-
-        // Add an accessor for time points
-        const timeAccessorIndex = gltf.accessors.length;
-        gltf.accessors.push({
-            bufferView: timeBufferViewIndex,
-            componentType: 5126, // FLOAT
-            count: times.length,
-            type: "SCALAR",
-            min: [times[0]],
-            max: [times[times.length - 1]]
-        });
-
-        // Add animation for each bone
-        for (const [boneName, nodeIndex] of nodeIndices.entries()) {
-            // We collect position and rotation data from the frames.
-            const positions: number[] = [];
-            const rotations: number[] = [];
-
-            for (const keyframe of this.keyframes) {
-                const boneData = keyframe.keyData.find(bd => bd.boneName === boneName);
-
-                if (boneData) {
-                    // Bone position
-                    positions.push(
-                        boneData.position[0],
-                        boneData.position[1],
-                        boneData.position[2]
-                    );
-
-                    // Bone rotation (make sure the quaternion is normalized)
-                    let qx = boneData.quanternion[0] || 0;
-                    let qy = boneData.quanternion[1] || 0;
-                    let qz = boneData.quanternion[2] || 0;
-                    let qw = boneData.quanternion[3] || 1.0;
-
-                    // Normalizing the quaternion
-                    const len = Math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
-                    if (len > 0 && len !== 1) {
-                        qx /= len;
-                        qy /= len;
-                        qz /= len;
-                        qw /= len;
-                    }
-
-                    rotations.push(qx, qy, qz, qw);
-                } else {
-                    // If there is no data for this frame, we use the previous values.
-                    if (positions.length >= 3) {
-                        positions.push(
-                            positions[positions.length - 3],
-                            positions[positions.length - 2],
-                            positions[positions.length - 1]
-                        );
-                    } else {
-                        // Or zero values ​​if there is no previous data.
-                        positions.push(0, 0, 0);
-                    }
-
-                    if (rotations.length >= 4) {
-                        rotations.push(
-                            rotations[rotations.length - 4],
-                            rotations[rotations.length - 3],
-                            rotations[rotations.length - 2],
-                            rotations[rotations.length - 1]
-                        );
-                    } else {
-                        // Or a unit quaternion if there is no previous data.
-                        rotations.push(0, 0, 0, 1);
-                    }
-                }
-            }
-
-            if (positions.length === 0 || rotations.length === 0) continue;
-
-            // Create buffers for positions and rotations
-            const positionsArray = new Float32Array(positions);
-            const rotationsArray = new Float32Array(rotations);
-
-            // Add position data to the buffer
-            const positionsBufferOffset = addToBuffer(new Uint8Array(positionsArray.buffer));
-
-            // Add a buffer view for the positions
-            const positionBufferViewIndex = gltf.bufferViews.length;
-            gltf.bufferViews.push({
-                buffer: 0,
-                byteOffset: positionsBufferOffset,
-                byteLength: positionsArray.byteLength
-            });
-
-            // Add an accessor for the positions
-            const positionAccessorIndex = gltf.accessors.length;
-            gltf.accessors.push({
-                bufferView: positionBufferViewIndex,
-                componentType: 5126, // FLOAT
-                count: this.keyframes.length,
-                type: "VEC3",
-                min: [
-                    Math.min(...positions.filter((_, i) => i % 3 === 0)),
-                    Math.min(...positions.filter((_, i) => i % 3 === 1)),
-                    Math.min(...positions.filter((_, i) => i % 3 === 2))
-                ],
-                max: [
-                    Math.max(...positions.filter((_, i) => i % 3 === 0)),
-                    Math.max(...positions.filter((_, i) => i % 3 === 1)),
-                    Math.max(...positions.filter((_, i) => i % 3 === 2))
-                ]
-            });
-
-            // Add rotation data to the buffer
-            const rotationsBufferOffset = addToBuffer(new Uint8Array(rotationsArray.buffer));
-
-            // Add a buffer view for rotations
-            const rotationBufferViewIndex = gltf.bufferViews.length;
-            gltf.bufferViews.push({
-                buffer: 0,
-                byteOffset: rotationsBufferOffset,
-                byteLength: rotationsArray.byteLength
-            });
-
-            // Add an accessor for rotations
-            const rotationAccessorIndex = gltf.accessors.length;
-            gltf.accessors.push({
-                bufferView: rotationBufferViewIndex,
-                componentType: 5126, // FLOAT
-                count: this.keyframes.length,
-                type: "VEC4",
-                min: [
-                    Math.min(...rotations.filter((_, i) => i % 4 === 0)),
-                    Math.min(...rotations.filter((_, i) => i % 4 === 1)),
-                    Math.min(...rotations.filter((_, i) => i % 4 === 2)),
-                    Math.min(...rotations.filter((_, i) => i % 4 === 3))
-                ],
-                max: [
-                    Math.max(...rotations.filter((_, i) => i % 4 === 0)),
-                    Math.max(...rotations.filter((_, i) => i % 4 === 1)),
-                    Math.max(...rotations.filter((_, i) => i % 4 === 2)),
-                    Math.max(...rotations.filter((_, i) => i % 4 === 3))
-                ]
-            });
-
-            // Add animation samplers
-            const positionSamplerIndex = animation.samplers.length;
-            animation.samplers.push({
-                input: timeAccessorIndex,
-                output: positionAccessorIndex,
-                interpolation: "LINEAR"
-            });
-
-            const rotationSamplerIndex = animation.samplers.length;
-            animation.samplers.push({
-                input: timeAccessorIndex,
-                output: rotationAccessorIndex,
-                interpolation: "LINEAR"
-            });
-
-            // Add animation channels for position and rotation
-            animation.channels.push({
-                sampler: positionSamplerIndex,
-                target: {
-                    node: nodeIndex,
-                    path: "translation"
-                }
-            });
-
-            animation.channels.push({
-                sampler: rotationSamplerIndex,
-                target: {
-                    node: nodeIndex,
-                    path: "rotation"
-                }
-            });
-        }
-
-        // Adding animation to glTF
-        gltf.animations.push(animation);
-
-        // Combine all buffers into one
-        const totalBufferData = new Uint8Array(totalBufferSize);
-        for (const buffer of buffers) {
-            totalBufferData.set(buffer.data, buffer.byteOffset);
-        }
-
-        // Update the total buffer size
-        gltf.buffers[0].byteLength = totalBufferSize;
-
-        // Encode the buffer in base64
-        let base64Buffer = '';
-        for (let i = 0; i < totalBufferData.length; i++) {
-            base64Buffer += String.fromCharCode(totalBufferData[i]);
-        }
-        gltf.buffers[0].uri = `data:application/octet-stream;base64,${btoa(base64Buffer)}`;
-
-        // Export glTF as JSON
-        const gltfString = JSON.stringify(gltf, null, 2);
-        return new Blob([gltfString], { type: 'application/json' });
+    /**
+     * Direct port of the original calculateFootRotation.
+     */
+    private calculateFootRotation(
+        hip: THREE.Vector3,
+        ankle: THREE.Vector3,
+        hipRot: THREE.Quaternion,
+    ): THREE.Quaternion {
+        const footDir = ankle.clone().sub(hip).normalize()
+        const local   = toLocalSpace(footDir, hipRot)
+        const defaultDir = new THREE.Vector3(0, 0, 1)
+
+        const angleY = clamp(
+            Math.atan2(local.x, local.z),
+            HUMAN_LIMITS.KNEE_Y[0], HUMAN_LIMITS.KNEE_Y[1],
+        )
+
+        // Matches Quaternion.RotationYawPitchRoll(0, angleY, 0)
+        return new THREE.Quaternion().setFromEuler(new THREE.Euler(angleY, 0, 0, 'YXZ'))
     }
 
-    exportToVMD(fileName: string = "akira_motion.vmd"): Blob {
-        if (!this._Model || this.keyframes.length === 0) {
-            throw new Error("Модель не инициализирована или нет кадров анимации");
-        }
+    // ── Keyframe storage ────────────────────────────────────────────────────
 
-        function encodeShiftJIS(str: string): Uint8Array {
-            const unicodeArray = Encoding.stringToCode(str)
-            const sjisArray = Encoding.convert(unicodeArray, {
-                to: "SJIS",
-                from: "UNICODE",
+    private storeKeyframe() {
+        const keyData: KeyFrameType['keyData'] = []
+        this.boneMap.forEach((bone, name) => {
+            keyData.push({
+                boneName: name,
+                position:   [bone.position.x,   bone.position.y,   bone.position.z],
+                quaternion: [bone.quaternion.x,  bone.quaternion.y, bone.quaternion.z, bone.quaternion.w],
             })
-            return new Uint8Array(sjisArray)
-        }
+        })
+        this.keyframes.push({
+            keyNum:    this.keyframes.length,
+            keyData,
+            morphData: [],
+        })
+    }
 
-        // Function for comparing two frames
-        const areFramesSimilar = (frame1: any, frame2: any, threshold: number = 0.003): boolean => {
-            // Comparing the positions of the bones
-            for (let i = 0; i < frame1.boneFrames.length; i++) {
-                const pos1 = frame1.boneFrames[i].position;
-                const pos2 = frame2.boneFrames[i].position;
+    exportToJSON(): string {
+        return JSON.stringify(this.keyframes, null, 2)
+    }
 
-                if (Math.abs(pos1.x - pos2.x) > threshold ||
-                    Math.abs(pos1.y - pos2.y) > threshold ||
-                    Math.abs(pos1.z - pos2.z) > threshold) {
-                    return false;
-                }
-
-                // Comparing rotations (quaternions)
-                const rot1 = frame1.boneFrames[i].rotation;
-                const rot2 = frame2.boneFrames[i].rotation;
-
-                if (Math.abs(rot1.x - rot2.x) > threshold ||
-                    Math.abs(rot1.y - rot2.y) > threshold ||
-                    Math.abs(rot1.z - rot2.z) > threshold ||
-                    Math.abs(rot1.w - rot2.w) > threshold) {
-                    return false;
-                }
-            }
-
-            // Comparing the morphemes
-            for (let i = 0; i < frame1.morphFrames.length; i++) {
-                if (Math.abs(frame1.morphFrames[i].weight - frame2.morphFrames[i].weight) > threshold * 10) {
-                    return false;
-                }
-            }
-
-            return true;
-        };
-
-        // Frame filtering - removing similar frames
-        const filterSimilarFrames = (frames: any[]): any[] => {
-            if (frames.length <= 1) return frames;
-
-            const filteredFrames = [frames[0]];
-            let lastFrame = frames[0];
-
-            for (let i = 1; i < frames.length; i++) {
-                if (!areFramesSimilar(lastFrame, frames[i])) {
-                    filteredFrames.push(frames[i]);
-                    lastFrame = frames[i];
-                }
-            }
-
-            console.log(`Фильтрация: ${frames.length} -> ${filteredFrames.length} кадров`);
-            return filteredFrames;
-        };
-
-        const writeBoneFrame = (
-            dataView: DataView,
-            offset: number,
-            name: string,
-            frame: number,
-            position: Vector3,
-            rotation: Quaternion
-        ): number => {
-            const nameBytes = encodeShiftJIS(name);
-            for (let i = 0; i < 15; i++) {
-                dataView.setUint8(offset + i, i < nameBytes.length ? nameBytes[i] : 0);
-            }
-            offset += 15;
-
-            dataView.setUint32(offset, frame, true);
-            offset += 4;
-
-            dataView.setFloat32(offset, position.x, true);
-            offset += 4;
-            dataView.setFloat32(offset, position.y, true);
-            offset += 4;
-            dataView.setFloat32(offset, position.z, true);
-            offset += 4;
-
-            dataView.setFloat32(offset, rotation.x, true);
-            offset += 4;
-            dataView.setFloat32(offset, rotation.y, true);
-            offset += 4;
-            dataView.setFloat32(offset, rotation.z, true);
-            offset += 4;
-            dataView.setFloat32(offset, rotation.w, true);
-            offset += 4;
-
-            // Interpolation parameters (64 bytes)
-            for (let i = 0; i < 64; i++) {
-                dataView.setUint8(offset + i, 20);
-            }
-            offset += 64;
-
-            return offset;
-        };
-
-        const writeMorphFrame = (
-            dataView: DataView,
-            offset: number,
-            name: string,
-            frame: number,
-            weight: number
-        ): number => {
-            const nameBytes = encodeShiftJIS(name);
-            for (let i = 0; i < 15; i++) {
-                dataView.setUint8(offset + i, i < nameBytes.length ? nameBytes[i] : 0);
-            }
-            offset += 15;
-
-            dataView.setUint32(offset, frame, true);
-            offset += 4;
-
-            dataView.setFloat32(offset, weight, true);
-            offset += 4;
-
-            return offset;
-        };
-
-        // We collect data from keyframes
-        const frames = this.keyframes.map(keyframe => {
-            const boneFrames = keyframe.keyData.map(data => {
-                // Apply the correct scaling to the legs
-                const heightScale = 1.0;
-
-                // Only for the root bone, we save the position for IK of the legs and arms.
-                if (data.boneName === MMDModelBones.RootBone ||
-                    data.boneName === MMDModelBones.LeftFootIK ||
-                    data.boneName === MMDModelBones.RightFootIK ||
-                    data.boneName === MMDModelBones.LeftArm ||
-                    data.boneName === MMDModelBones.RightArm) {
-                    return {
-                        name: data.boneName,
-                        // For the legs we use special scaling along Y
-                        position: new Vector3(
-                            data.position[0],
-                            data.boneName === MMDModelBones.RootBone ?
-                                data.position[1] * heightScale :
-                                data.position[1],
-                            data.position[2]
-                        ),
-                        rotation: new Quaternion(
-                            data.quanternion[0] || 0,
-                            data.quanternion[1] || 0,
-                            data.quanternion[2] || 0,
-                            data.quanternion[3] || 1
-                        )
-                    };
-                }
-
-                // For the remaining bones, we don't use the position (only rotation)
-                return {
-                    name: data.boneName,
-                    position: new Vector3(0, 0, 0),
-                    rotation: new Quaternion(
-                        data.quanternion[0] || 0,
-                        data.quanternion[1] || 0,
-                        data.quanternion[2] || 0,
-                        data.quanternion[3] || 1
-                    )
-                };
-            });
-            return { boneFrames, morphFrames: keyframe.morphData };
-        });
-
-        // We apply several stages of filtering to significantly reduce the number of frames
-
-        // 1. First, we try sampling frames with a step (taking every Nth frame)
-        const samplingStep = Math.max(1, Math.floor(frames.length / 3000));
-        const sampledFrames = frames.filter((_, index) => index % samplingStep === 0);
-
-        // 2. Then we remove similar frames to further reduce the size.
-        const filteredFrames = filterSimilarFrames(sampledFrames);
-
-        // Let's make sure that the first and last frames are always included.
-        if (frames.length > 1 && filteredFrames.length > 1) {
-            if (!areFramesSimilar(filteredFrames[filteredFrames.length - 1], frames[frames.length - 1])) {
-                filteredFrames.push(frames[frames.length - 1]);
-            }
-        }
-
-        const frameCount = filteredFrames.length;
-        const boneCnt = filteredFrames[0].boneFrames.length;
-        const morphCnt = filteredFrames[0].morphFrames.length;
-        const headerSize = 30 + 20;
-        const boneFrameSize = 15 + 4 + 12 + 16 + 64;
-        const morphFrameSize = 15 + 4 + 4;
-        const totalSize =
-            headerSize + 4 + boneFrameSize * frameCount * boneCnt + 4 + morphFrameSize * frameCount * morphCnt + 4 + 4 + 4;
-
-        const buffer = new ArrayBuffer(totalSize);
-        const dataView = new DataView(buffer);
-        let offset = 0;
-
-        // We write the header
-        const header = "Vocaloid Motion Data 0002";
-        for (let i = 0; i < 30; i++) {
-            dataView.setUint8(offset + i, i < header.length ? header.charCodeAt(i) : 0);
-        }
-        offset += 30;
-
-        // We record the model name (empty in this case)
-        offset += 20;
-
-        // We record the number of bone frames.
-        dataView.setUint32(offset, frameCount * boneCnt, true);
-        offset += 4;
-
-        // Generating bone frames
-        for (let i = 0; i < frameCount; i++) {
-            for (const boneFrame of filteredFrames[i].boneFrames) {
-                offset = writeBoneFrame(
-                    dataView,
-                    offset,
-                    boneFrame.name,
-                    i,
-                    boneFrame.position,
-                    boneFrame.rotation
-                );
-            }
-        }
-
-        // We record the number of morph frames.
-        dataView.setUint32(offset, frameCount * morphCnt, true);
-        offset += 4;
-
-        // Generating morph frames
-        for (let i = 0; i < frameCount; i++) {
-            for (const morphFrame of filteredFrames[i].morphFrames) {
-                offset = writeMorphFrame(
-                    dataView,
-                    offset,
-                    morphFrame.name,
-                    i,
-                    morphFrame.weight
-                );
-            }
-        }
-
-        // We record the number of frames for other types (all 0 in this example)
-        dataView.setUint32(offset, 0, true); // Number of camera frames
-        offset += 4;
-        dataView.setUint32(offset, 0, true); // Number of light frames
-        offset += 4;
-        dataView.setUint32(offset, 0, true); // Number of frames for self-shadowing
-        offset += 4;
-
-        return new Blob([buffer], { type: "application/octet-stream" });
+    clearKeyframes() {
+        this.keyframes = []
     }
 }
 
+// ─── HolisticParser ───────────────────────────────────────────────────────────
+
 class HolisticParser {
-    mainBody: NormalizedLandmark[]
-    leftWorldFingers: NormalizedLandmark[]
+    mainBody:          NormalizedLandmark[]
+    leftWorldFingers:  NormalizedLandmark[]
     rightWorldFingers: NormalizedLandmark[]
-    poseLandmarks: NormalizedLandmark[]
-    faceLandmarks: NormalizedLandmark[]
+    poseLandmarks:     NormalizedLandmark[]
+    faceLandmarks:     NormalizedLandmark[]
+
     constructor(holisticResult: HolisticLandmarkerResult) {
-        this.mainBody = holisticResult.poseWorldLandmarks?.[0] || [];
-        this.leftWorldFingers = holisticResult.leftHandLandmarks?.[0] || [];
-        this.rightWorldFingers = holisticResult.rightHandLandmarks?.[0] || [];
-        this.poseLandmarks = holisticResult.poseLandmarks?.[0] || [];
-        this.faceLandmarks = holisticResult.faceLandmarks?.[0] || [];
+        this.mainBody          = holisticResult.poseWorldLandmarks?.[0]  || []
+        this.leftWorldFingers  = holisticResult.leftHandLandmarks?.[0]   || []
+        this.rightWorldFingers = holisticResult.rightHandLandmarks?.[0]  || []
+        this.poseLandmarks     = holisticResult.poseLandmarks?.[0]       || []
+        this.faceLandmarks     = holisticResult.faceLandmarks?.[0]       || []
     }
 
-    static ParseHolistic(holisticResult: HolisticLandmarkerResult): HolisticParser {
-        return new HolisticParser(holisticResult);
+    static ParseHolistic(r: HolisticLandmarkerResult): HolisticParser {
+        return new HolisticParser(r)
     }
 }
